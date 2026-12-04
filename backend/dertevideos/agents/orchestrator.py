@@ -144,6 +144,14 @@ def create_production(ctx, owner_id: str, project_id: str, command: str, *, budg
 def _block(ctx, pid: str, blockers: list[dict]) -> None:
     ctx.db.execute("UPDATE productions SET status='needs_input', blocker_json=?, updated_at=? WHERE id=?",
                    (dumps(blockers), now_iso(), pid))
+    # a blocked market analysis must not keep showing "analysing"
+    st = loads(ctx.db.one("SELECT state_json FROM productions WHERE id=?", (pid,))["state_json"])
+    m = st.get("market") or {}
+    mt = ctx.db.one("SELECT status FROM production_tasks WHERE production_id=? AND key='market_intelligence'", (pid,))
+    if mt and mt["status"] != "done" and m.get("status") not in ("awaiting", "approved", "rejected"):
+        m["status"] = "blocked"
+        st["market"] = m
+        ctx.db.execute("UPDATE productions SET state_json=? WHERE id=?", (dumps(st), pid))
     p = ctx.db.one("SELECT owner_id FROM productions WHERE id=?", (pid,))
     ctx.db.notify(p["owner_id"], "production_blocked", "La producción necesita tu intervención",
                   blockers[0]["message"][:400], link=f"/#/production/{pid}")
@@ -278,6 +286,8 @@ def run_task(ctx, job: dict, hb) -> dict:
                 return {"skipped": msg}
             ctx.db.execute("UPDATE productions SET status='failed', blocker_json=?, updated_at=? WHERE id=?",
                            (dumps([{"kind": "error", "task": t["key"], "message": msg[:800]}]), now_iso(), t["production_id"]))
+            if t["key"] == "market_intelligence":
+                rt.set_state("market", {**(rt.state().get("market") or {}), "status": "failed", "error": msg[:400]})
             p = ctx.db.one("SELECT owner_id FROM productions WHERE id=?", (t["production_id"],))
             ctx.db.notify(p["owner_id"], "production_failed", f"Fallo en {t['key']}", msg[:400], link=f"/#/production/{t['production_id']}")
             from . import director_agent
@@ -309,6 +319,10 @@ def resume(ctx, pid: str) -> list[dict]:
     if blockers:
         _block(ctx, pid, blockers)
         return blockers
+    st = loads(prod["state_json"])
+    if (st.get("market") or {}).get("status") in ("blocked", "running"):
+        st["market"]["status"] = "queued"
+        ctx.db.execute("UPDATE productions SET state_json=? WHERE id=?", (dumps(st), pid))
     live = {r["id"] for r in ctx.db.all(
         "SELECT t.id FROM production_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.production_id=? "
         "AND t.status IN ('queued','running') AND j.status IN ('queued','running')", (pid,))}

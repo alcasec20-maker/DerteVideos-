@@ -27,7 +27,7 @@ def snapshot(ctx, role: str) -> dict:
             "database": str(ctx.settings.database_path), "db_exists": ctx.settings.database_path.exists(),
             "key_fingerprint": ctx.secrets.fingerprint, "key_sources": ctx.settings.key_sources,
             "env_credentials": env, "blender": engine.binary_info(), "ffmpeg": shutil.which(ctx.settings.ffmpeg_bin) or ctx.settings.ffmpeg_bin,
-            "agent_id_env": bool(os.environ.get("ANTHROPIC_AGENT_ID")), "git_sha": os.environ.get("DV_GIT_SHA", "")}
+            "agent_id_env": bool(os.environ.get("ANTHROPIC_AGENT_ID")), "git_sha": __import__("dertevideos.version", fromlist=["sha"]).sha()}
 
 
 def report(ctx, role: str) -> None:

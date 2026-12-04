@@ -77,6 +77,11 @@ function marketView(o) {
   const waiting = m.status !== "awaiting";
   if (waiting || !rep) {
     const t = o.tasks.find((x) => x.key === "market_intelligence");
+    if (["blocked", "failed"].includes(m.status) || ["needs_input", "failed"].includes(o.production.status)) {
+      return `${o.blockers.length ? blockerCard(o) : ""}<div class="intel-wait"><div class="orb ai" style="background:linear-gradient(135deg,#8a4b2c,var(--orange))">${icon("alert", "lg")}</div>
+        <h2>Análisis de mercado detenido</h2><p class="muted">${esc(m.error || (o.blockers[0] || {}).message || t?.error || "La producción necesita tu intervención.")}</p>
+        <p class="dim" style="font-size:13px">No se ha gastado nada en producción audiovisual. Resuelve el problema y pulsa Reanudar: continuará desde el análisis sin repetir lo ya hecho.</p></div>`;
+    }
     return `${o.blockers.length ? blockerCard(o) : ""}
       <div class="intel-wait">
         <div class="orb ai">${icon("brain", "lg")}</div>
@@ -170,6 +175,7 @@ function marketView(o) {
 function bindMarket() {
   const o = S.prod, id = o.production.id, rep = o.market?.report;
   bindCharts();
+  if (!rep) return;
   document.querySelectorAll("[data-title]").forEach((b) => (b.onclick = () => { S.mkTitle = S.mkTitle === b.dataset.title ? null : b.dataset.title; softRender(); }));
   const fb = $("#mkfb"); if (fb) fb.oninput = () => (S.mkFb = fb.value);
   const act = async (action, body, ok) => {

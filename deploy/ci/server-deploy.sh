@@ -135,6 +135,7 @@ for s in "${APP_SERVICES[@]}"; do
   fi
 done
 
+echo "$NEW" > backend/dertevideos/BUILD_SHA        # /healthz reports the deployed commit
 step "Construyendo imágenes (la versión actual sigue atendiendo)"
 if ! nice -n 10 docker compose -p "$PROJECT" "${CF[@]}" build --pull "${APP_SERVICES[@]}"; then
   restore_checkout
@@ -228,6 +229,14 @@ if ! healthy; then
 fi
 
 [ $CADDY_CHANGED = 1 ] && { compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile && log "Caddy recargado (sin reiniciar, certificados intactos)"; }
+
+# ---------------------------------------------------------------- real verification in production (no secrets printed)
+step "Verificación real en producción"
+compose exec -T api python -m dertevideos.verify || log "⚠ Verificación: hay etapas que no pueden ejecutarse (ver «stages» arriba)"
+for w in "${WORKERS[@]}"; do
+  log "Worker $w (lo que ve este contenedor):"
+  compose exec -T "$w" python -m dertevideos.verify --process-only || true
+done
 
 # ---------------------------------------------------------------- post-checks
 [ "$(sha256sum .env | cut -d' ' -f1)" = "$ENV_SUM_BEFORE" ] || log "⚠ .env ha cambiado durante el despliegue (no debería ocurrir)"

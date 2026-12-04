@@ -47,10 +47,11 @@ const elapsed = (a, b) => { const s = Math.max(0, ((b ? new Date(b) : new Date()
 const PSTATUS = { planning: ["info", "Planificando"], running: ["info", "En producción"], assembling: ["info", "Montaje final"], needs_input: ["warn", "Necesita tu intervención"],
   completed: ["ok", "Terminado"], failed: ["err", "Error"], cancelled: ["", "Cancelado"], paused: ["", "En pausa"] };
 function prodStatus(p) {
+  if (["needs_input", "failed", "cancelled", "completed"].includes(p.status)) return PSTATUS[p.status] || ["", p.status];   // real state wins
   const mk = p.market_status || p.market?.status;
   if (["running", "planning"].includes(p.status) && mk === "awaiting") return ["ai-c", "Revisa el análisis de mercado"];
   if (["running", "planning"].includes(p.status) && ["running", "queued"].includes(mk)) return ["ai-c", "Análisis de mercado"];
-  if (p.status === "cancelled" && mk === "rejected") return ["", "Descartado tras el análisis"];
+
   const art = p.art_status || p.art?.status;
   if (["running", "planning"].includes(p.status) && art === "awaiting") return ["ai-c", "Elige el estilo visual"];
   if (["running", "planning"].includes(p.status) && ["generating", "queued"].includes(art)) return ["ai-c", "Dirección artística"];
@@ -427,9 +428,10 @@ function productionView() {
   const o = S.prod;
   const title = esc(o.spec?.director?.title || "Nueva producción");
   const art = o.art || {}, mk = o.market || {};
-  if (["running", "queued", "awaiting"].includes(mk.status) && o.production.status !== "cancelled")
+  const stopped = ["needs_input", "failed", "cancelled"].includes(o.production.status);
+  if (["running", "queued", "awaiting", "blocked", "failed"].includes(mk.status) && !(stopped && mk.status !== "awaiting") && o.production.status !== "cancelled")
     return { title: esc(mk.report?.topic || "Análisis de mercado"), back: "#/projects", wide: true, html: marketView(o) };
-  if (!mk.status && !o.scenes.length && o.tasks.some((t) => t.key === "market_intelligence" && t.status !== "done") && o.production.status !== "cancelled")
+  if (!stopped && !mk.status && !o.scenes.length && o.tasks.some((t) => t.key === "market_intelligence" && t.status !== "done"))
     return { title: "Análisis de mercado", back: "#/projects", wide: true, html: marketView(o) };
   if (["generating", "queued", "awaiting"].includes(art.status) && o.production.status !== "cancelled") return { title, back: "#/projects", wide: true, html: artView(o) };
   return { title, back: "#/projects", wide: true, actions: `<span id="livedot" class="live-dot ${S.live?.connected ? "on" : ""}"><i></i>En directo</span>`, html: studioView(o) };
@@ -637,16 +639,26 @@ function bindStudio() {
   if (sc) { let t = null; sc.oninput = () => { clearTimeout(t); t = setTimeout(() => { S.frameT = +sc.value; render(); }, 140); }; }
   const sb = $("#scenebtn"); if (sb) sb.onclick = () => sceneSheet(S.sel);
   document.querySelectorAll("[data-agent]").forEach((b) => (b.onclick = () => agentSheet(b.dataset.agent)));
-  document.querySelectorAll("[data-pact]").forEach((b) => (b.onclick = async () => {
-    if (b.dataset.pact === "cancel" && !confirm("¿Cancelar la producción? Lo ya generado se conserva.")) return;
-    b.disabled = true;
-    try { S.prod = await api(`/api/productions/${id}/${b.dataset.pact}`, { method: "POST" }); } catch (e) { toast(e.message, "err"); }
-    render();
-  }));
-  const setb = $("#setbud"); if (setb) setb.onclick = async () => { try { await api(`/api/productions/${id}/budget`, { method: "POST", body: { budget_usd: +$("#newbud").value } }); toast("Presupuesto autorizado", "ok"); await liveRefresh(); } catch (e) { toast(e.message, "err"); } };
+  bindProdActions(id);
   const bib = $("#bible"); if (bib) bib.onclick = bibleSheet;
   const cs = $("#costs"); if (cs) cs.onclick = costsSheet;
   bindDirectorPanel(id);
+}
+function bindProdActions(id) {
+  document.querySelectorAll("[data-pact]").forEach((b) => (b.onclick = async () => {
+    if (b.dataset.pact === "cancel" && !confirm("¿Cancelar la producción? Lo ya generado se conserva.")) return;
+    b.disabled = true; const t = b.textContent; b.textContent = b.dataset.pact === "resume" ? "Reanudando…" : "Cancelando…";
+    try {
+      S.prod = await api(`/api/productions/${id}/${b.dataset.pact}`, { method: "POST" });
+      if (b.dataset.pact === "resume") {
+        const bl = S.prod.blockers || [];
+        if (S.prod.production.status === "needs_input" && bl.length) toast(`Sigue bloqueada: ${bl[0].message}`, "err");
+        else toast("Reanudada desde la etapa pendiente (sin repetir lo ya hecho)", "ok");
+      }
+    } catch (e) { toast(e.message, "err"); b.disabled = false; b.textContent = t; }
+    render();
+  }));
+  const setb = $("#setbud"); if (setb) setb.onclick = async () => { try { await api(`/api/productions/${id}/budget`, { method: "POST", body: { budget_usd: +$("#newbud").value } }); toast("Presupuesto autorizado", "ok"); await liveRefresh(); } catch (e) { toast(e.message, "err"); } };
 }
 function stepScene(d) {
   const sc = S.prod.scenes; if (!sc.length) return;
@@ -929,7 +941,7 @@ function budgetSheet() {
 function bindProdView() {
   if (S.view === "create") bindCreate();
   else if (S.view === "projects") bindProjects();
-  else if (S.view === "production") { if ($(".intel-hero") || $(".intel-wait")) bindMarket(); else if ($(".ad-grid")) bindArt(); else bindStudio(); }
+  else if (S.view === "production") { if ($(".intel-hero") || $(".intel-wait")) bindMarket(); else if ($(".ad-grid")) bindArt(); else bindStudio(); bindProdActions(S.prod.production.id); }
   else if (S.view === "watch") { const b = $("#bible"); if (b) b.onclick = bibleSheet; bindPerformance(S.prod.production.id); }
   else if (S.view === "intel") bindIntel();
   else if (S.view === "library") bindLibrary();

@@ -5,3 +5,4 @@ __pycache__/
 .pytest_cache/
 *.part
 node_modules/
+backend/dertevideos/BUILD_SHA

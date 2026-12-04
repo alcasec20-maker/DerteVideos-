@@ -266,3 +266,31 @@ def test_blender_real_render_short_clip(tmp_path):
         assert (p.width, p.height) == (320, 180) and 0.9 <= p.duration_s <= 1.1
     finally:
         shutil.rmtree(work)
+
+
+def test_blocked_market_is_not_shown_as_analysing_and_resume_continues(ctx, fakes):
+    from dertevideos.agents import orchestrator
+    from dertevideos.db import loads
+    uid, proj = _user_project(ctx)
+    pid = orchestrator.create_production(ctx, uid, proj, "Documental de 2 minutos sobre Roma", budget_usd=40, overrides={"duration_s": 120})
+    st = loads(ctx.db.one("SELECT state_json FROM productions WHERE id=?", (pid,))["state_json"])
+    st["market"] = {"status": "running", "round": 1}
+    ctx.db.execute("UPDATE productions SET state_json=? WHERE id=?", (json.dumps(st), pid))
+    orchestrator._block(ctx, pid, [{"kind": "credentials", "provider": "anthropic", "message": "Falta la clave de Claude"}])
+    o = orchestrator.overview(ctx, pid)
+    assert o["production"]["status"] == "needs_input" and o["market"]["status"] == "blocked"
+    assert orchestrator.resume(ctx, pid) == []
+    o = orchestrator.overview(ctx, pid)
+    assert o["production"]["status"] == "running" and o["market"]["status"] == "queued"
+    _drain(ctx, approve=False)
+    assert orchestrator.overview(ctx, pid)["market"]["status"] == "awaiting"
+    assert ctx.db.one("SELECT COUNT(*) n FROM market_analyses WHERE production_id=?", (pid,))["n"] == 1    # analysed once
+
+
+def test_verify_cli_runs_offline(ctx, capsys):
+    from dertevideos import verify
+    _user_project(ctx)
+    rc = verify.main(["--offline"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["users"][0]["stages"]["market_analysis"].startswith("falta: anthropic")
+    assert rc == 1 and "sk-" not in json.dumps(out)

@@ -791,7 +791,8 @@ async def manifest(request: Request):
 
 async def health(request: Request):
     ctx_of(request).db.one("SELECT 1")
-    return JSONResponse({"ok": True})
+    from .. import version
+    return JSONResponse({"ok": True, "version": version.sha()[:12]})
 
 
 def create_app(ctx: svc.Context | None = None) -> Starlette:
