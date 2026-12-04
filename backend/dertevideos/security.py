@@ -52,19 +52,27 @@ def decode_token(secret: str, token: str) -> str | None:
 
 
 class SecretBox:
-    """Encrypts third-party tokens at rest (Fernet = AES-128-CBC + HMAC-SHA256)."""
+    """Encrypts third-party tokens at rest (Fernet = AES-128-CBC + HMAC-SHA256).
+    Encrypts with the primary key; decrypts with the primary or any fallback key."""
 
-    def __init__(self, encryption_key: str, fallback_secret: str):
-        if encryption_key:
-            key = encryption_key.encode()
-        else:  # development only: derive from the (ephemeral) secret key
-            key = base64.urlsafe_b64encode(
-                HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"dertevideos-dev").derive(fallback_secret.encode())
-            )
-        self._f = Fernet(key)
+    def __init__(self, encryption_key: str, fallback_secret: str = "", fallbacks: tuple = ()):
+        from cryptography.fernet import MultiFernet
+        if not encryption_key:   # test/dev contexts that pass only a secret
+            encryption_key = base64.urlsafe_b64encode(
+                HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"dertevideos-dev").derive(fallback_secret.encode())).decode()
+        self._primary = Fernet(encryption_key.encode())
+        self._all = MultiFernet([self._primary] + [Fernet(k.encode()) for k in fallbacks])
+        self.fingerprint = hashlib.sha256(encryption_key.encode()).hexdigest()[:12]
 
     def encrypt(self, plaintext: str) -> str:
-        return self._f.encrypt(plaintext.encode()).decode()
+        return self._primary.encrypt(plaintext.encode()).decode()
 
     def decrypt(self, ciphertext: str) -> str:
-        return self._f.decrypt(ciphertext.encode()).decode()
+        return self._all.decrypt(ciphertext.encode()).decode()
+
+    def is_primary(self, ciphertext: str) -> bool:
+        try:
+            self._primary.decrypt(ciphertext.encode())
+            return True
+        except Exception:  # noqa: BLE001
+            return False

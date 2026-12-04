@@ -306,7 +306,8 @@ def test_preflight_blocks_without_credentials(ctx):
         prod = orchestrator.create_production(ctx, uid, pid, "Documental de 15 minutos sobre Augusto")
         ov = orchestrator.overview(ctx, prod)
         assert ov["production"]["status"] == "needs_input"
-        assert {b["provider"] for b in ov["blockers"]} == {"anthropic", "elevenlabs"}
+        # market analysis only needs Claude; narration is required later (after commercial approval)
+        assert {b["provider"] for b in ov["blockers"]} == {"anthropic"}
         assert ctx.db.one("SELECT COUNT(*) n FROM jobs")["n"] == 0
     finally:
         runtime.PROVIDER_FACTORY = None

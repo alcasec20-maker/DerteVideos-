@@ -376,6 +376,15 @@ def approve(ctx, pid: str, *, title: str | None = None, notes: str | None = None
                                    "notes": (notes or "")[:2000], "score": rep["score"]["value"], "niche": rep.get("niche")}}
     ctx.db.execute("UPDATE productions SET spec_json=?, updated_at=? WHERE id=?", (dumps(spec), now_iso(), pid))
     rt.event("market_approved", "Propuesta aprobada · comienza la preproducción artística", agent=AGENT)
+    from . import director_agent
+    director_agent.maybe_turn(ctx, pid, "aprobacion_comercial",
+                              "El usuario ha aprobado el análisis de mercado" + (f" con el título «{chosen}»" if chosen else "") +
+                              ". Consulta el estado y la estrategia (dv_production_status, dv_read strategy) y deja tus indicaciones "
+                              "de dirección para el resto de la producción con dv_note. La dirección artística la aprobará el usuario.")
+    blockers, _ = orchestrator.preflight(ctx, rt.owner, stage="production")      # narration etc. needed from here on
+    if blockers:
+        orchestrator._block(ctx, pid, blockers)
+        return
     orchestrator.advance(ctx, pid)
 
 

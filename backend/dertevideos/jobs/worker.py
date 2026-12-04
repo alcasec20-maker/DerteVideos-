@@ -19,8 +19,8 @@ from .queue import JobCancelled
 log = logging.getLogger("dertevideos.worker")
 
 
-def process_one(ctx: Context, worker_id: str) -> bool:
-    job = ctx.queue.claim(worker_id)
+def process_one(ctx: Context, worker_id: str, types: set[str] | None = None) -> bool:
+    job = ctx.queue.claim(worker_id, types)
     if not job:
         return False
     jid = job["id"]
@@ -69,9 +69,18 @@ def run_forever(poll_interval: float = 1.0) -> None:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     log.info("worker %s started", worker_id)
+    from .. import diagnostics
+    last_report = 0.0
+    types = {t.strip() for t in os.environ.get("DV_WORKER_JOB_TYPES", "").split(",") if t.strip()} or None
     while not stop:
+        if time.time() - last_report > 60:        # cross-container diagnostics (no secret values)
+            try:
+                diagnostics.report(ctx, "worker")
+            except Exception:  # noqa: BLE001
+                log.exception("diagnostics report failed")
+            last_report = time.time()
         try:
-            if not process_one(ctx, worker_id):
+            if not process_one(ctx, worker_id, types):
                 time.sleep(poll_interval)
         except Exception:  # noqa: BLE001
             log.exception("worker loop error")

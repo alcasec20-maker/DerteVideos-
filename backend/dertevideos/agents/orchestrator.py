@@ -72,17 +72,30 @@ def estimate(command: str, settings: dict, avail: dict, duration_s: float | None
             "monthly_budget_usd": round(costs.monthly_budget_usd(), 2), "default_budget_usd": costs.default_production_budget_usd()}
 
 
-def preflight(ctx, owner_id: str) -> tuple[list[dict], dict]:
+def _cred_message(creds, provider: str, what: str) -> str:
+    inf = creds.info(provider)
+    if inf.get("stored_unreadable"):
+        return (f"La clave de {what} guardada en Ajustes no se puede descifrar con la clave de cifrado actual del servidor. "
+                "Vuelve a guardarla en Ajustes → Proveedores (las demás claves se conservan).")
+    return f"Falta la clave de {what}"
+
+
+def preflight(ctx, owner_id: str, stage: str = "production") -> tuple[list[dict], dict]:
+    """stage='market': only what the market analysis needs (Claude). stage='production': everything to produce."""
     creds = Credentials(ctx.db, ctx.secrets, owner_id)
     avail = availability(creds, build_providers(creds))
     blockers = []
     if not avail["llm"]:
         blockers.append({"kind": "credentials", "provider": "anthropic",
-                         "message": "Falta la clave de Claude (ANTHROPIC_API_KEY): la necesitan Director, Investigador, Guionista, "
-                                    "Director cinematográfico, Retención y Control de calidad."})
+                         "message": _cred_message(creds, "anthropic", "Claude (ANTHROPIC_API_KEY)") + ": la necesitan Derte Intelligence, "
+                                    "Director, Investigador, Guionista, Director cinematográfico, Retención y Control de calidad."})
+    if stage == "market":
+        return blockers, avail
     if not avail["tts"]:
         blockers.append({"kind": "credentials", "provider": "elevenlabs",
-                         "message": "Falta un proveedor de narración: ELEVENLABS_API_KEY (recomendado, marcas de tiempo precisas) u OPENAI_API_KEY."})
+                         "message": "Falta un proveedor de narración: ELEVENLABS_API_KEY (recomendado, marcas de tiempo precisas) u OPENAI_API_KEY." +
+                                    "".join(f" {_cred_message(creds, p, n)}." for p, n in (("elevenlabs", "ElevenLabs"), ("openai", "OpenAI"))
+                                            if creds.info(p).get("stored_unreadable"))})
     return blockers, avail
 
 
@@ -113,7 +126,7 @@ def create_production(ctx, owner_id: str, project_id: str, command: str, *, budg
     add_task(ctx, pid, "visual_bible", ["art_approval"])
     add_task(ctx, pid, "storyboard", ["retention", "visual_bible"])
     add_task(ctx, pid, "qc_review", ["storyboard"])
-    blockers, avail = preflight(ctx, owner_id)
+    blockers, avail = preflight(ctx, owner_id, stage="market")
     est = estimate(command, {**{"resolution": "4k", "fps": 24}, **(overrides or {})}, avail,
                    duration_s=(overrides or {}).get("duration_s"))
     ctx.db.execute("UPDATE productions SET state_json=json_set(state_json,'$.estimate',json(?)) WHERE id=?", (dumps(est), pid))
@@ -134,6 +147,10 @@ def _block(ctx, pid: str, blockers: list[dict]) -> None:
     p = ctx.db.one("SELECT owner_id FROM productions WHERE id=?", (pid,))
     ctx.db.notify(p["owner_id"], "production_blocked", "La producción necesita tu intervención",
                   blockers[0]["message"][:400], link=f"/#/production/{pid}")
+    from . import director_agent
+    director_agent.maybe_turn(ctx, pid, "bloqueo", "La producción se ha bloqueado: " + " | ".join(b["message"] for b in blockers)[:1500] +
+                              ". Diagnostica con dv_production_status/dv_providers y explica al usuario qué debe hacer (dv_note). "
+                              "Si ya está resuelto, reanuda con dv_retry.")
 
 
 def expand_scenes(rt: Runtime, scenes: list[dict]) -> None:
@@ -196,6 +213,11 @@ def advance(ctx, pid: str) -> None:
                            (now_iso(), now_iso(), pid))
             ctx.db.notify(prod["owner_id"], "production_done", "Documental terminado",
                           "Tu producción está lista para ver y descargar.", link=f"/#/production/{pid}")
+            from . import director_agent
+            director_agent.maybe_turn(ctx, pid, "entrega", "El documental está entregado. Haz la revisión final: calidad (dv_read quality, "
+                                      "dv_media_probe final), coste frente a presupuesto y estrategia de publicación. Si una escena "
+                                      "necesita una corrección pequeña y cabe en tu límite, aplícala con dv_scene_change; si no, "
+                                      "recomiéndala. Termina con un informe para el usuario (dv_note kind=report).")
         return
     st = loads(ctx.db.one("SELECT state_json FROM productions WHERE id=?", (pid,))["state_json"])
     art_ok = (st.get("art") or {}).get("status") == "approved"
@@ -258,6 +280,9 @@ def run_task(ctx, job: dict, hb) -> dict:
                            (dumps([{"kind": "error", "task": t["key"], "message": msg[:800]}]), now_iso(), t["production_id"]))
             p = ctx.db.one("SELECT owner_id FROM productions WHERE id=?", (t["production_id"],))
             ctx.db.notify(p["owner_id"], "production_failed", f"Fallo en {t['key']}", msg[:400], link=f"/#/production/{t['production_id']}")
+            from . import director_agent
+            director_agent.maybe_turn(ctx, t["production_id"], "fallo", f"La tarea {t['key']} ha fallado: {msg[:800]}. Diagnostica la "
+                                      "causa e informa al usuario con dv_note. No reanudes si la causa no está resuelta.")
             traceback.print_exc()
             return {"failed": msg}
         raise
@@ -272,13 +297,27 @@ def run_task(ctx, job: dict, hb) -> dict:
 
 
 def resume(ctx, pid: str) -> list[dict]:
+    """Continue from the last completed task. Never re-runs finished work, never duplicates a task whose
+    job is still queued/running, and releases reservations left by interrupted calls."""
     prod = ctx.db.one("SELECT * FROM productions WHERE id=?", (pid,))
-    blockers, _ = preflight(ctx, prod["owner_id"])
+    if prod["status"] in ("running", "assembling") and not prod["blocker_json"]:
+        advance(ctx, pid)
+        return []
+    market_ok = (loads(prod["state_json"]).get("market") or {}).get("status") == "approved"
+    has_market = bool(ctx.db.one("SELECT 1 FROM production_tasks WHERE production_id=? AND key='market_intelligence'", (pid,)))
+    blockers, _ = preflight(ctx, prod["owner_id"], stage="production" if (market_ok or not has_market) else "market")
     if blockers:
         _block(ctx, pid, blockers)
         return blockers
-    ctx.db.execute("UPDATE production_tasks SET status='pending', attempts=0, error=NULL WHERE production_id=? "
-                   "AND status IN ('blocked','failed','cancelled','queued','running')", (pid,))
+    live = {r["id"] for r in ctx.db.all(
+        "SELECT t.id FROM production_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.production_id=? "
+        "AND t.status IN ('queued','running') AND j.status IN ('queued','running')", (pid,))}
+    for t in ctx.db.all("SELECT id FROM production_tasks WHERE production_id=? AND status IN ('blocked','failed','cancelled','queued','running')",
+                        (pid,)):
+        if t["id"] not in live:
+            ctx.db.execute("UPDATE production_tasks SET status='pending', attempts=0, error=NULL WHERE id=?", (t["id"],))
+    ctx.db.execute("DELETE FROM budget_reservations WHERE production_id=? AND NOT EXISTS (SELECT 1 FROM production_tasks t "
+                   "JOIN jobs j ON j.id=t.job_id WHERE t.production_id=budget_reservations.production_id AND j.status='running')", (pid,))
     ctx.db.execute("UPDATE productions SET status='running', blocker_json=NULL, updated_at=? WHERE id=?", (now_iso(), pid))
     advance(ctx, pid)
     return []
@@ -390,8 +429,15 @@ def overview(ctx, pid: str) -> dict:
             "narration_ready": bool(nar.get("key")), "timing": nar.get("timing_source"),
             "preview": ren.get("previews"), "versions": len((state.get("scene_versions") or {}).get(str(n), [])),
             "cost_usd": round(sum(r["s"] for r in costs_rows if r["scene"] == n), 4)})
-    events = ctx.db.all("SELECT id, type, scene, agent, message, created_at FROM production_events WHERE production_id=? "
-                        "ORDER BY id DESC LIMIT 40", (pid,))
+    events = ctx.db.all("SELECT id, type, scene, agent, message, created_at, json_extract(data_json,'$.thumb') AS thumb "
+                        "FROM production_events WHERE production_id=? ORDER BY id DESC LIMIT 40", (pid,))
+    live3d = {}
+    for e in ctx.db.all("SELECT scene, json_extract(data_json,'$.thumb') AS thumb, type, message FROM production_events "
+                        "WHERE production_id=? AND type IN ('blender_sketch','blender_frame') ORDER BY id", (pid,)):
+        if e["scene"] is not None and e["thumb"]:
+            live3d[e["scene"]] = {"thumb": e["thumb"], "type": e["type"], "message": e["message"]}
+    for sv in scene_view:
+        sv["live3d"] = live3d.get(sv["scene"])
     art_state = state.get("art") or {}
     return {
         "production": {k: prod[k] for k in ("id", "project_id", "command", "status", "mode", "budget_usd", "output_asset_id",

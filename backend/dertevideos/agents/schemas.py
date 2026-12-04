@@ -56,8 +56,8 @@ RETENTION = obj({
 SHOT = obj({
     "visual_type": {"type": "string", "enum": [
         "stock_video", "stock_image", "archive_image", "generated_image", "generated_video",
-        "map", "timeline", "title", "quote", "text_reveal"]},
-    "description": S, "search_query": S, "era": S, "location": S,
+        "map", "timeline", "title", "quote", "text_reveal", "render_3d"]},
+    "description": S, "scene_3d": S, "blender_equivalent": {"type": "boolean"}, "search_query": S, "era": S, "location": S,
     "camera": {"type": "string", "enum": ["push_in", "pull_out", "pan_left", "pan_right", "tilt_up", "drift", "static"]},
     "weight": N, "speed": N, "overlay_text": S, "generation_prompt": S,
     "map": obj({"view_start": {"type": "array", "items": N}, "view_end": {"type": "array", "items": N}, "title": S,

@@ -257,7 +257,8 @@ def render(ctx: svc.Context, job: dict, hb: HB) -> dict:
 
 def tts(ctx: svc.Context, job: dict, hb: HB) -> dict:
     p = job["payload"]
-    providers = available_tts(ctx.settings)
+    from ..credentials import Credentials
+    providers = available_tts(Credentials(ctx.db, ctx.secrets, job.get("owner_id")))
     prov = providers.get(p.get("provider", "openai"))
     if not prov:
         raise PermanentError("No hay proveedor de TTS configurado (OPENAI_API_KEY)")
@@ -320,8 +321,14 @@ def intel_followup(ctx, job, hb):
     return followup(ctx, job, hb)
 
 
+def director_turn(ctx, job, hb):
+    from ..agents.director_agent import turn
+    return turn(ctx, job, hb)
+
+
 HANDLERS = {
     "agent_task": agent_task,
+    "director_turn": director_turn,
     "intel_followup": intel_followup,
     "ingest_asset": ingest_asset,
     "auto_edit": auto_edit,

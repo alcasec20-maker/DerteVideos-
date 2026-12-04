@@ -219,13 +219,25 @@ async def delete_account(request: Request):
 
 # ---------------------------------------------------------------- system
 
+def _creds(request: Request):
+    """Unified credential resolution (Ajustes → encrypted store, then environment) for the current user."""
+    from ..credentials import Credentials
+    return Credentials(ctx_of(request).db, ctx_of(request).secrets, current_user(request)["id"])
+
+
+async def diagnostics(request: Request):
+    from .. import diagnostics as diag
+    ctx = ctx_of(request)
+    current_user(request)
+    return JSONResponse(diag.overview(ctx))
+
 async def capabilities(request: Request):
     ctx = ctx_of(request)
     current_user(request)
     import shutil as _sh
     return JSONResponse({
-        "planner": {"rules": True, "claude": bool(ctx.settings.anthropic_api_key), "claude_model": ctx.settings.claude_model},
-        "tts": sorted(available_tts(ctx.settings)),
+        "planner": {"rules": True, "claude": bool(_creds(request).get("anthropic")), "claude_model": ctx.settings.claude_model},
+        "tts": sorted(available_tts(_creds(request))),
         "render": {"ffmpeg": bool(_sh.which(ctx.settings.ffmpeg_bin)), "encoders": ["libx264"], "max_resolution": "4k"},
         "storage": "local", "queue": "database",
         "phases": {"1": "en curso", "2": "planificada", "3": "planificada", "4": "planificada", "5": "planificada",
@@ -570,11 +582,12 @@ async def command(request: Request):
     req = parse_request(text).to_dict()
     assets = ctx.db.all("SELECT * FROM assets WHERE project_id=? AND origin IN ('upload','tts') ORDER BY created_at", (p["id"],))
     llm_plan, planner, llm_error, usage = None, "rules", None, None
-    if ctx.settings.anthropic_api_key:
+    claude_key = _creds(request).get("anthropic")
+    if claude_key:
         est = costs.estimate_llm(4000, 3500)
         try:
             costs.guard(est, p["budget_usd"], svc.spent_usd(ctx, p["id"]))
-            llm_plan, usage = plan_with_claude(ctx.settings.anthropic_api_key, ctx.settings.claude_model, req, assets)
+            llm_plan, usage = plan_with_claude(claude_key, ctx.settings.claude_model, req, assets)
             planner = "claude"
             svc.record_cost(ctx, p["id"], None, "llm", "actual",
                             costs.estimate_llm(usage["input_tokens"], usage["output_tokens"]), **usage)
@@ -793,6 +806,7 @@ def create_app(ctx: svc.Context | None = None) -> Starlette:
         Route("/api/auth/me", me),
         Route("/api/account", delete_account, methods=["DELETE"]),
         Route("/api/system/capabilities", capabilities),
+        Route("/api/system/diagnostics", diagnostics),
         Route("/api/projects", list_projects, methods=["GET"]),
         Route("/api/projects", create_project_route, methods=["POST"]),
         Route("/api/projects/{pid}", project_detail, methods=["GET"]),

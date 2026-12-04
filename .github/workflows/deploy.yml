@@ -35,8 +35,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12", cache: pip, cache-dependency-path: backend/requirements.txt }
-      - name: System packages
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core >/dev/null && (sudo apt-get install -y -qq fonts-inter >/dev/null || true)
+      - name: System packages (FFmpeg + Blender for the real render test)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core blender >/dev/null && (sudo apt-get install -y -qq fonts-inter >/dev/null || true) && blender --version | head -1
       - name: Python packages
         run: pip install -q -r requirements.txt numpy pillow scipy scikit-learn
       - name: Tests (no real provider calls, no credits used)
@@ -47,9 +47,25 @@ jobs:
       - name: Shell scripts syntax
         run: for f in ../deploy/ci/*.sh; do bash -n "$f"; done
 
+  image:
+    # Builds the production image and runs a real Blender render + the Blender tests INSIDE it.
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_tests) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production image
+        run: docker build -f deploy/Dockerfile -t dertevideos:ci .
+      - name: Blender self-test inside the image
+        run: docker run --rm dertevideos:ci python -c "import json; from dertevideos.media.blender import engine; r = engine.selftest(); print(json.dumps(r)); assert r['ok'], r"
+      - name: Blender render test inside the image
+        run: |
+          docker run --rm -e DV_DATA_DIR=/tmp/dvdata -v "$PWD/backend/tests:/app/tests:ro" -w /app dertevideos:ci \
+            python -m pytest -q -p no:cacheprovider tests/test_credentials_director_blender.py -k "blender"
+
   deploy:
-    needs: [test]
-    if: ${{ always() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    needs: [test, image]
+    if: ${{ always() && (needs.test.result == 'success' || needs.test.result == 'skipped') && (needs.image.result == 'success' || needs.image.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180          # includes waiting for running renders to finish (drain)
     environment: production

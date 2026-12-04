@@ -758,6 +758,17 @@ def assets(rt: Runtime, task: dict, hb) -> dict:
                 r = generate_image(rt, sh, n, task["id"])
                 if r:
                     rt.note("fallback", f"Plano {k + 1}: sin material real adecuado; se usó una recreación generada", n)
+        elif vt == "render_3d":
+            r = blender_shot(rt, sh, n, k, need, task["id"], hb)
+            if r is None:
+                r = generate_image(rt, sh, n, task["id"])
+        elif vt == "generated_video" and sh.get("blender_equivalent") and blender_available():
+            r = blender_shot(rt, sh, n, k, need, task["id"], hb)      # equivalent quality at a fraction of Runway's cost
+            if r is None:
+                r = generate_image(rt, sh, n, task["id"])
+                if r:
+                    v = generate_video(rt, sh, n, task["id"], r)
+                    r = v or r
         elif vt in ("generated_image", "generated_video"):
             r = generate_image(rt, sh, n, task["id"])
             if r and vt == "generated_video":
@@ -787,6 +798,28 @@ def assets(rt: Runtime, task: dict, hb) -> dict:
                     "visual_type": vt, "description": sh.get("description", "")})
     rt.event("scene_assets_ready", f"Escena {n}: recursos listos ({len(out)} planos)", scene=n, agent="assets")
     return {"shots": out}
+
+
+def blender_available() -> bool:
+    from ..media.blender import engine
+    return engine.available()
+
+
+def blender_shot(rt: Runtime, sh: dict, n: int, k: int, seconds: float, task_id: str, hb) -> dict | None:
+    from ..media.blender import engine, spec as bspec
+    from . import animator3d
+    if not engine.available():
+        rt.note("blender", f"Plano 3D de la escena {n}: Blender no está instalado en este worker", n)
+        return None
+    brief = sh.get("scene_3d") or sh.get("generation_prompt") or sh.get("description", "")
+    try:
+        r = animator3d.render_shot(rt, brief, scene=n, k=k, seconds=max(2.5, seconds), task_id=task_id,
+                                   hb=lambda p, st: hb(None, st))
+        rt.event("animation_done", f"Render 3D Blender · escena {n}", scene=n, agent="animator")
+        return r
+    except (engine.BlenderError, bspec.SpecError) as e:
+        rt.note("blender", f"Render 3D de la escena {n} no realizado: {str(e)[:240]}", n)
+        return None
 
 
 def _shot_thumb(rt: Runtime, r: dict, n: int, k: int) -> str | None:

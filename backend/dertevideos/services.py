@@ -30,7 +30,7 @@ def build_context(settings: Settings | None = None) -> Context:
     db = Database(s.database_path)
     db.migrate()
     return Context(settings=s, db=db, storage=LocalStorage(s.storage_dir),
-                   queue=JobQueue(db, s.worker_lease_seconds), secrets=SecretBox(s.encryption_key, s.secret_key))
+                   queue=JobQueue(db, s.worker_lease_seconds), secrets=SecretBox(s.encryption_key, s.secret_key, s.encryption_fallbacks))
 
 
 # ---------------- projects ----------------

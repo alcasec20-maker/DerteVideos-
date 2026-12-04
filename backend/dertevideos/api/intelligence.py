@@ -178,3 +178,50 @@ ROUTES = [
     Route("/api/youtube/callback", yt_callback),
     Route("/api/youtube", yt_disconnect, methods=["DELETE"]),
 ]
+
+
+# ---------------------------------------------------------------- Production Director (Anthropic Managed Agent)
+
+async def director_settings(request: Request):
+    from ..agents import director_agent
+    ctx = ctx_of(request)
+    u = current_user(request)
+    if request.method == "PUT":
+        try:
+            director_agent.save_settings(ctx, u["id"], await body_json(request))
+        except (ValueError, TypeError) as e:
+            return err(400, str(e))
+        ctx.db.audit(u["id"], "director.settings", None)
+    return JSONResponse(director_agent.get_settings(ctx, u["id"]))
+
+
+async def director_verify(request: Request):
+    import asyncio
+    from ..agents import director_agent
+    ctx = ctx_of(request)
+    u = current_user(request)
+    res = await asyncio.to_thread(director_agent.verify, ctx, u["id"])
+    return JSONResponse({"result": res, "settings": director_agent.get_settings(ctx, u["id"])})
+
+
+async def production_director(request: Request):
+    from ..agents import director_agent
+    ctx = ctx_of(request)
+    u = current_user(request)
+    p = _owned(request, u)
+    if request.method == "POST":
+        d = await body_json(request)
+        msg = str(d.get("message", "")).strip()
+        if len(msg) < 2:
+            return err(400, "Escribe un mensaje para el director")
+        jid = director_agent.maybe_turn(ctx, p["id"], "usuario", "Mensaje del usuario: " + msg[:4000])
+        if not jid:
+            return err(409, "El director no está configurado: añade el ID del agente y la clave de Claude en Ajustes")
+    return JSONResponse(director_agent.transcript(ctx, p["id"]))
+
+
+ROUTES += [
+    Route("/api/director/settings", director_settings, methods=["GET", "PUT"]),
+    Route("/api/director/verify", director_verify, methods=["POST"]),
+    Route("/api/productions/{prid}/director", production_director, methods=["GET", "POST"]),
+]

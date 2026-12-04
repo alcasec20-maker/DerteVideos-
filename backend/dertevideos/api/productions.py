@@ -13,6 +13,9 @@ from starlette.routing import Route
 from .. import library, services as svc
 from ..agents import orchestrator
 from ..credentials import KEYLESS, PROVIDERS, Credentials
+from ..providers.check import CHECKS as _CHECKS
+
+CHECKABLE = set(_CHECKS)
 from ..db import dumps, loads, now_iso
 from ..planner import costs
 from .app import body_json, ctx_of, current_user, err
@@ -34,9 +37,11 @@ async def estimate(request: Request):
         dur = float(q["duration_s"]) if q.get("duration_s") else None
     except ValueError:
         return err(400, "duración inválida")
-    blockers, avail = orchestrator.preflight(ctx, u["id"])
+    blockers, avail = orchestrator.preflight(ctx, u["id"], stage="market")
+    later, _ = orchestrator.preflight(ctx, u["id"], stage="production")
+    warnings = [b for b in later if b not in blockers]
     est = orchestrator.estimate(cmd, {"resolution": q.get("resolution", "4k"), "fps": 24}, avail, duration_s=dur)
-    return JSONResponse({"estimate": est, "blockers": blockers, "availability": avail})
+    return JSONResponse({"estimate": est, "blockers": blockers, "warnings": warnings, "availability": avail})
 
 
 async def create(request: Request):
@@ -265,32 +270,64 @@ async def acquisition_dismiss(request: Request):
 
 # ---------------------------------------------------------------- providers & budget
 
+def _last_checks(ctx, uid: str) -> dict:
+    return {r["provider"]: {"status": r["status"], **loads(r["detail_json"]), "checked_at": r["checked_at"]}
+            for r in ctx.db.all("SELECT * FROM provider_checks WHERE user_id=?", (uid,))}
+
+
+def _provider_list(ctx, uid: str) -> list[dict]:
+    from ..media.blender import engine
+    creds = Credentials(ctx.db, ctx.secrets, uid)
+    checks = _last_checks(ctx, uid)
+    out = []
+    for k, v in PROVIDERS.items():
+        inf = creds.info(k)
+        out.append({"id": k, "label": v[1], "unlocks": v[2], "env": v[0] or None, "keyless": k in KEYLESS,
+                    "configured": inf["configured"], "source": inf.get("source"), "hint": inf.get("hint"),
+                    "stored_unreadable": inf.get("stored_unreadable", False), "env_var": inf.get("env_var"),
+                    "checkable": k in CHECKABLE, "check": checks.get(k)})
+    b = engine.binary_info()
+    out.append({"id": "blender", "label": "Blender · motor 3D local", "unlocks": "Escenas 3D, reconstrucciones, personajes estilizados, "
+                "mapas en relieve y animación por bpy en modo headless. Gratuito, sin clave API.", "env": "DV_BLENDER_BIN", "keyless": True,
+                "local": True, "configured": bool(b["path"]), "source": f"{b['version'] or 'Blender'} · {b['device']}" if b["path"] else None,
+                "checkable": True, "check": checks.get("blender")})
+    return out
+
+
 async def providers(request: Request):
     ctx = ctx_of(request)
     u = current_user(request)
-    creds = Credentials(ctx.db, ctx.secrets, u["id"])
-    from ..providers.generation import Blender
-    out = [{"id": k, "label": v[1], "unlocks": v[2], "env": v[0] or None, "keyless": k in KEYLESS,
-            "configured": creds.has(k), "source": creds.source(k)} for k, v in PROVIDERS.items()]
-    out.append({"id": "blender", "label": "Blender (worker)", "unlocks": "Parallax 2.5D por capas y escenas 3D con modelos",
-                "env": "DV_BLENDER_BIN", "keyless": True, "configured": Blender().available,
-                "source": "binario local" if Blender().available else None})
-    return JSONResponse({"providers": out, "verified_live": False,
-                         "note": "Los adaptadores externos están implementados según la documentación pública pero no se han "
-                                 "verificado contra los servicios reales desde el entorno de construcción."})
+    return JSONResponse({"providers": _provider_list(ctx, u["id"])})
+
+
+def _store_check(ctx, uid: str, name: str, res: dict) -> None:
+    detail = {k: v for k, v in res.items() if k in ("error", "label", "ms", "http", "models", "credits", "chars_left", "tier",
+                                                    "version", "render_seconds", "device", "binary")}
+    detail["models"] = (detail.get("models") or [])[:8]
+    ctx.db.execute("INSERT INTO provider_checks(user_id, provider, status, detail_json, checked_at) VALUES (?,?,?,?,?) "
+                   "ON CONFLICT(user_id, provider) DO UPDATE SET status=excluded.status, detail_json=excluded.detail_json, "
+                   "checked_at=excluded.checked_at", (uid, name, res.get("status", "error"), dumps(detail), now_iso()))
 
 
 async def provider_check(request: Request):
-    """Minimal connectivity check per provider (free/near-free endpoints)."""
+    """Real connectivity/credential check, all providers or one (?provider=). Results are stored and shown."""
     import asyncio
-    from ..providers.check import run_all
+    from ..providers.check import check_one
     ctx = ctx_of(request)
     u = current_user(request)
     creds = Credentials(ctx.db, ctx.secrets, u["id"])
-    keys = {k: creds.get(k) for k in ("anthropic", "openai", "pixabay", "elevenlabs", "runway", "youtube")}
-    res = await asyncio.to_thread(run_all, keys)
-    ctx.db.audit(u["id"], "providers.check", None, ok=[k for k, v in res.items() if v.get("ok")])
-    return JSONResponse(res)
+    only = request.path_params.get("provider") or request.query_params.get("provider")
+    names = [only] if only else sorted(CHECKABLE)
+    if any(n not in CHECKABLE for n in names):
+        return err(404, "Proveedor sin comprobación disponible")
+
+    async def one(n):
+        return n, await asyncio.to_thread(check_one, n, None if n == "blender" else creds.get(n))
+    res = dict(await asyncio.gather(*(one(n) for n in names)))
+    for n, r in res.items():
+        _store_check(ctx, u["id"], n, r)
+    ctx.db.audit(u["id"], "providers.check", only, ok=[k for k, v in res.items() if v.get("ok")])
+    return JSONResponse({"results": res, "providers": _provider_list(ctx, u["id"])})
 
 
 async def regenerate(request: Request):
@@ -320,13 +357,19 @@ async def provider_set(request: Request):
     d = await body_json(request)
     secret = str(d.get("secret", "")).strip()
     if len(secret) < 8 or len(secret) > 500:
-        return err(400, "Clave inválida")
+        return err(400, "Clave vacía o con formato inválido: no se ha modificado la clave existente")
     try:
         creds.set(prov, secret)
     except ValueError as e:
         return err(400, str(e))
     ctx.db.audit(u["id"], "provider.set", prov)
-    return JSONResponse({"ok": True})
+    result = None
+    if prov in CHECKABLE:                       # verify immediately: status updates without restarting anything
+        import asyncio
+        from ..providers.check import check_one
+        result = await asyncio.to_thread(check_one, prov, creds.get(prov))
+        _store_check(ctx, u["id"], prov, result)
+    return JSONResponse({"ok": True, "check": result, "providers": _provider_list(ctx, u["id"])})
 
 
 async def budget(request: Request):
@@ -559,6 +602,7 @@ ROUTES = [
     Route("/api/acquisitions/{qid}/dismiss", acquisition_dismiss, methods=["POST"]),
     Route("/api/providers", providers),
     Route("/api/providers/check", provider_check, methods=["POST"]),
+    Route("/api/providers/{provider}/check", provider_check, methods=["POST"]),
     Route("/api/providers/{provider}", provider_set, methods=["PUT", "DELETE"]),
     Route("/api/budget", budget, methods=["GET", "PUT"]),
 ]

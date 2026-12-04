@@ -149,13 +149,13 @@ async function loadProdView(r) {
   } else if (v === "production" || v === "watch") {
     if (!S.prod || S.prod.production.id !== r.id) { S.sel = null; S.frameT = null; S.live = { events: [] }; S.artPick = null; }
     S.prod = await api(`/api/productions/${r.id}`);
-    if (v === "production") liveConnect(r.id);
+    if (v === "production") { liveConnect(r.id); S.dirT = await api(`/api/productions/${r.id}/director`).catch(() => null); if (!S.director) S.director = await api("/api/director/settings").catch(() => null); }
   } else if (v === "library") {
     S.libOffset = 0;
     const q = encodeURIComponent(S.libQ || ""), k = S.libKind || "";
     [S.lib, S.acq] = await Promise.all([api(`/api/library?q=${q}&kind=${k}&limit=48`), api("/api/acquisitions")]);
   } else if (v === "settings") {
-    [S.provs, S.budget] = await Promise.all([api("/api/providers"), api("/api/budget")]);
+    [S.provs, S.budget, S.director] = await Promise.all([api("/api/providers"), api("/api/budget"), api("/api/director/settings").catch(() => null)]);
   } else if (v === "intel") {
     await loadIntel();
   }
@@ -184,7 +184,7 @@ function updateLiveDot() { const d = $("#livedot"); if (d) d.className = "live-d
 async function liveRefresh() {
   if (S.view !== "production" || !S.prod) return;
   let next;
-  try { next = await api(`/api/productions/${S.prod.production.id}`); } catch { return; }
+  try { next = await api(`/api/productions/${S.prod.production.id}`); S.dirT = await api(`/api/productions/${S.prod.production.id}/director`).catch(() => S.dirT); } catch { return; }
   const strip = (o) => JSON.stringify({ ...o, production: { ...o.production, updated_at: null } });
   if (strip(next) === strip(S.prod)) return;      // nothing changed: don't disturb reading/scrolling
   S.prod = next;
@@ -311,7 +311,8 @@ function estimateBox(est) {
   return `<div class="row" style="justify-content:space-between;align-items:baseline"><span class="muted">Coste estimado</span><span class="total">${money(e.total)}</span></div>
     <div class="lines">${Object.entries(e.lines).filter(([, v]) => v > 0).map(([k, v]) => `<span>${esc({ llm: "IA (Claude)", tts: "Narración", image_gen: "Imágenes", video_gen: "Vídeo IA", vision_embeddings: "Análisis", render: "Render" }[k] || k)} ${money(v)}</span>`).join("")}</div>
     <div class="dim" style="font-size:12px;margin-top:6px">Estimación con precios configurables. Los bocetos de preproducción tienen presupuesto propio.</div>
-    ${est.blockers.map((x) => `<div class="notice">${icon("alert", "sm")}<span>${esc(x.message)} <a href="#/settings">Configurar</a></span></div>`).join("")}`;
+    ${est.blockers.map((x) => `<div class="notice">${icon("alert", "sm")}<span>${esc(x.message)} <a href="#/settings">Configurar</a></span></div>`).join("")}
+    ${(est.warnings || []).map((x) => `<div class="notice info">${icon("alert", "sm")}<span>Para producir (después del análisis de mercado): ${esc(x.message)} <a href="#/settings">Configurar</a></span></div>`).join("")}`;
 }
 let estTimer = null;
 function scheduleEstimate() {
@@ -550,6 +551,7 @@ function studioView(o) {
       <div><div class="section-head" style="margin-bottom:8px"><h2 style="font-size:17px">Agentes</h2></div>
         <div class="agents">${AGENTS.map(([k, l, ic]) => { const a = agentState(k, o);
           return `<button class="agent ${a.st}" data-agent="${k}"><span class="top"><span class="av">${icon(ic, "sm")}</span><span class="nm">${l}</span></span><span class="st">${esc(a.sub)}</span></button>`; }).join("")}</div></div>
+      ${directorPanel()}
       <div class="surface"><div class="section-head" style="margin-bottom:4px"><h2 style="font-size:17px">Actividad</h2></div>
         <ul class="activity">${(o.events || []).slice(0, 12).map((e) => `<li><span class="status-dot ${/error|fail/.test(e.type) ? "err" : /done|ready|rendered|approved|delivered|found|generated/.test(e.type) ? "ok" : ""}" style="margin-top:6px"></span>
           <span style="min-width:0">${esc(e.message)}</span><span class="when">${ago(e.created_at)}</span></li>`).join("") || `<li class="dim">Sin actividad todavía</li>`}</ul></div>
@@ -579,6 +581,7 @@ function monitorView(o, s) {
   let inner;
   if (S.frameT != null && pv) inner = `<img src="/api/productions/${id}/scenes/${s.scene}/frame?t=${S.frameT.toFixed(3)}&h=${window.innerWidth >= 900 ? 720 : 480}" alt="Fotograma ${S.frameT.toFixed(2)} s">`;
   else if (pv) inner = `<video id="monitor-video" src="${mediaUrl(id, pv.dir + "/" + pv.preview)}" poster="${mediaUrl(id, pv.dir + "/" + pv.thumb)}" playsinline controls preload="metadata"></video>`;
+  else if (s.live3d) inner = `<img src="${mediaUrl(id, s.live3d.thumb)}" alt=""><div class="state" style="background:linear-gradient(transparent 55%,rgba(0,0,0,.75));place-items:end center"><span>${esc(s.live3d.message)}</span></div>`;
   else if (s.thumbs.length) inner = `<img src="${mediaUrl(id, s.thumbs[0])}" alt=""><div class="state" style="background:linear-gradient(transparent 55%,rgba(0,0,0,.75));place-items:end center"><span>${esc(STAGE_L[s.stage])} · aún sin segmento reproducible</span></div>`;
   else inner = `<div class="state"><div>${["generating", "rendering"].includes(s.stage) ? `<span class="ring indet" data-l="" style="margin:0 auto 10px;display:grid"></span>` : icon("clock", "lg")}<div style="margin-top:8px">${esc(STAGE_L[s.stage] || "Pendiente")}${s.agent ? ` · ${esc(s.agent)}` : ""}</div>${s.stage_text ? `<div class="dim" style="font-size:12.5px;margin-top:4px">${esc(s.stage_text)}</div>` : ""}</div></div>`;
   return `<div class="monitor">${inner}<div class="hud"><span class="pill">Escena ${s.scene}</span><span class="pill">${esc(STAGE_L[s.stage])}</span>${s.duration_source === "estimate" ? `<span class="pill">≈ duración estimada</span>` : ""}</div></div>
@@ -643,6 +646,7 @@ function bindStudio() {
   const setb = $("#setbud"); if (setb) setb.onclick = async () => { try { await api(`/api/productions/${id}/budget`, { method: "POST", body: { budget_usd: +$("#newbud").value } }); toast("Presupuesto autorizado", "ok"); await liveRefresh(); } catch (e) { toast(e.message, "err"); } };
   const bib = $("#bible"); if (bib) bib.onclick = bibleSheet;
   const cs = $("#costs"); if (cs) cs.onclick = costsSheet;
+  bindDirectorPanel(id);
 }
 function stepScene(d) {
   const sc = S.prod.scenes; if (!sc.length) return;
@@ -878,17 +882,15 @@ function settingsView() {
           <span>Preproducción (bocetos)</span><b>${eur(B.preproduction_eur)}</b><span>Producciones este mes</span><b>${B.productions ?? 0}</b>
           <span>Ahorro por reutilización</span><b>${money(B.saved_usd)}</b>${B.reserved_usd ? `<span>Reservado en trabajos activos</span><b>${money(B.reserved_usd)}</b>` : ""}</div>
       </div></section>
-    <section class="section"><div class="section-head"><h2>Proveedores</h2><button class="link" id="pchk" ${S.pchecking ? "disabled" : ""}>${S.pchecking ? "Comprobando…" : "Comprobar conexión"}</button></div>
-      <div class="list">${P.map((p) => { const c = C?.[p.id]; const ok = c ? c.ok : null;
-        return `<button class="list-row" data-prov="${p.id}"><span class="status-dot ${ok === true ? "ok" : ok === false ? "err" : p.configured ? "warn" : ""}"></span>
-          <span class="grow"><span class="t" style="display:block">${esc(p.label)}</span><span class="s" style="display:block">${ok === true ? "Operativo" : ok === false ? "Sin conexión" : p.configured ? "Configurado · sin comprobar" : "Sin configurar"} · ${esc(p.unlocks)}</span></span>${icon("chev", "chev sm")}</button>`; }).join("")}</div>
-      <div class="dim" style="font-size:12.5px;margin-top:8px">La comprobación usa endpoints gratuitos y no consume créditos. Las claves nunca se muestran.</div></section>
+    ${providersSection()}
+    ${directorSection()}
     <section class="section"><div class="section-head"><h2>Cuenta</h2></div>
       <div class="list"><div class="list-row"><span class="lic">${icon("user", "sm")}</span><span class="grow t">${esc(S.user.email)}</span></div>
         <a class="list-row" href="#/intel"><span class="lic">${icon("brain", "sm")}</span><span class="grow"><span class="t" style="display:block">Inteligencia de mercado</span><span class="s" style="display:block">Canal, YouTube Analytics, pesos y RPM</span></span>${icon("chev", "chev sm")}</a>
         <button class="list-row" id="install"><span class="lic">${icon("download", "sm")}</span><span class="grow"><span class="t" style="display:block">Instalar en iPhone o iPad</span><span class="s" style="display:block">Safari → Compartir → Añadir a pantalla de inicio</span></span>${icon("chev", "chev sm")}</button>
         <button class="list-row" id="logout"><span class="lic">${icon("logout", "sm")}</span><span class="grow t" style="color:var(--red)">Cerrar sesión</span></button></div></section>
-    <details class="adv"><summary>Ajustes avanzados ${icon("chev", "sm")}</summary><div class="body">
+    <details class="adv" ${S.diag ? "open" : ""}><summary>Ajustes avanzados ${icon("chev", "sm")}</summary><div class="body">
+      <div style="margin-bottom:12px">${diagnosticsBlock()}</div>
       <div class="list" style="margin-bottom:12px"><a class="list-row" href="#/editor"><span class="grow t">Editor avanzado (timeline manual)</span>${icon("chev", "chev sm")}</a></div>
       <div class="muted" style="font-size:13px;margin-bottom:8px">Tabla de precios (supuestos; editable con DV_PRICE_TABLE_JSON en el servidor)</div>
       <div class="list">${Object.entries(B.prices || {}).map(([k, v]) => `<div class="list-row" style="min-height:40px"><span class="grow mono">${esc(k)}</span><span class="val mono">${v}</span></div>`).join("")}</div>
@@ -898,7 +900,10 @@ function settingsView() {
 function bindSettings() {
   const ed = $("#budedit"); if (ed) ed.onclick = budgetSheet;
   const ch = $("#pchk");
-  if (ch) ch.onclick = async () => { S.pchecking = true; render(); try { S.pcheck = await api("/api/providers/check", { method: "POST" }); } catch (e) { toast(e.message, "err"); } S.pchecking = false; render(); };
+  if (ch) ch.onclick = async () => { S.pchecking = true; render(); try { const r = await api("/api/providers/check", { method: "POST" }); S.provs = { providers: r.providers }; } catch (e) { toast(e.message, "err"); } S.pchecking = false; render(); };
+  const de = $("#dredit"); if (de) de.onclick = directorSheet;
+  const dv = $("#drverify"); if (dv) dv.onclick = verifyDirector;
+  const dg = $("#diagbtn"); if (dg) dg.onclick = async () => { try { S.diag = await api("/api/system/diagnostics"); render(); } catch (e) { toast(e.message, "err"); } };
   document.querySelectorAll("[data-prov]").forEach((b) => (b.onclick = () => providerSheet(S.provs.providers.find((p) => p.id === b.dataset.prov))));
   const lo = $("#logout"); if (lo) lo.onclick = async () => { await api("/api/auth/logout", { method: "POST" }); S.user = null; liveDisconnect(); location.hash = "#/"; load(); };
   const ins = $("#install"); if (ins) ins.onclick = () => openSheet("Instalar DerteVideos", `<ol class="muted" style="padding-left:20px;line-height:1.9;margin-top:0"><li>Abre <b>videos.derteapp.com</b> en Safari.</li><li>Pulsa el botón <b>Compartir</b>.</li><li>Elige <b>Añadir a pantalla de inicio</b>.</li></ol>
@@ -920,22 +925,6 @@ function budgetSheet() {
       S.cr = null; toast("Presupuesto guardado", "ok"); closeSheet(); render(); } catch (e) { toast(e.message, "err"); }
   }; });
 }
-function providerSheet(p) {
-  if (!p) return;
-  const c = S.pcheck?.[p.id];
-  openSheet(p.label, `<p class="muted" style="margin-top:0">${esc(p.unlocks)}</p>
-    <div class="list" style="margin-bottom:12px"><div class="list-row"><span class="grow t">Estado</span><span class="val">${c ? (c.ok ? "Operativo" : "Sin conexión") : p.configured ? "Configurado" : "Sin configurar"}</span></div>
-      ${p.source ? `<div class="list-row"><span class="grow t">Origen de la clave</span><span class="val">${esc(p.source)}</span></div>` : ""}
-      ${c && !c.ok && c.error ? `<div class="list-row"><span class="grow s" style="white-space:normal">${esc(c.error)}</span></div>` : ""}</div>
-    ${p.keyless ? `<div class="dim">${p.env ? `Se configura en el servidor (${esc(p.env)}).` : "No requiere clave."}</div>` : `
-    <div class="field"><label for="pkey">Nueva clave (se guarda cifrada y no se vuelve a mostrar)</label><input type="password" id="pkey" autocomplete="off" placeholder="${esc(p.env || "clave")}"></div>
-    <div class="row"><button class="btn primary" id="psave" style="flex:1">Guardar</button>${p.source === "guardada (cifrada)" ? `<button class="btn ghost danger" id="prev">Quitar</button>` : ""}</div>`}`,
-  (sh) => {
-    const s = sh.querySelector("#psave"); if (s) s.onclick = async () => { try { await api(`/api/providers/${p.id}`, { method: "PUT", body: { secret: sh.querySelector("#pkey").value } }); toast("Clave guardada cifrada", "ok"); closeSheet(); await refresh(); } catch (e) { toast(e.message, "err"); } };
-    const r = sh.querySelector("#prev"); if (r) r.onclick = async () => { await api(`/api/providers/${p.id}`, { method: "DELETE" }); closeSheet(); await refresh(); };
-  });
-}
-
 /* ------------------------------------------------------------------ binding dispatcher + shortcuts */
 function bindProdView() {
   if (S.view === "create") bindCreate();

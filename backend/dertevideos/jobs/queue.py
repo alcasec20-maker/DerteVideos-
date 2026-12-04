@@ -41,7 +41,8 @@ class JobQueue:
         })
         return jid
 
-    def claim(self, worker_id: str) -> dict | None:
+    def claim(self, worker_id: str, types: set[str] | None = None) -> dict | None:
+        """types: restrict this worker to some job types (DV_WORKER_JOB_TYPES), e.g. a dedicated GPU worker."""
         now = datetime.now(timezone.utc)
         stale = _iso(now - timedelta(seconds=self.lease_seconds))
         with self.db.tx() as c:
@@ -52,9 +53,10 @@ class JobQueue:
             row = c.execute(
                 "UPDATE jobs SET status='running', locked_by=?, locked_at=?, attempts=attempts+1, "
                 "started_at=COALESCE(started_at, ?), stage='iniciando' "
-                "WHERE id = (SELECT id FROM jobs WHERE status='queued' AND run_after <= ? "
+                "WHERE id = (SELECT id FROM jobs WHERE status='queued' AND run_after <= ? " + (
+                    f"AND type IN ({','.join('?' * len(types))}) " if types else "") +
                 "            ORDER BY priority DESC, created_at ASC LIMIT 1) "
-                "RETURNING *", (worker_id, _iso(now), _iso(now), _iso(now))).fetchone()
+                "RETURNING *", (worker_id, _iso(now), _iso(now), _iso(now), *(sorted(types) if types else []))).fetchone()
         return dict(row) if row else None
 
     def heartbeat(self, job_id: str, progress: float | None = None, stage: str | None = None) -> None:
