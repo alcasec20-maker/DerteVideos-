@@ -19,6 +19,7 @@ PROVIDERS = {
     "pixabay": ("PIXABAY_API_KEY", "Pixabay (principal)", "Vídeo 4K y foto de stock con licencia Pixabay"),
     "runway": ("RUNWAYML_API_SECRET", "Runway", "Generación de vídeo (imagen→vídeo)"),
     "envato": ("ENVATO_API_TOKEN", "Envato Market (token personal)", "Descarga de artículos comprados en Envato Market"),
+    "youtube": ("YOUTUBE_API_KEY", "YouTube Data API", "Inteligencia de mercado: competencia, rendimiento de vídeos similares y seguimiento de vídeos publicados"),
     "wikimedia": ("", "Wikimedia Commons", "Imágenes y vídeo con licencia libre (sin clave)"),
     "internet_archive": ("", "Internet Archive", "Vídeo de dominio público / CC (sin clave)"),
 }

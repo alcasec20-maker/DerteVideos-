@@ -315,8 +315,14 @@ def agent_task(ctx, job, hb):
     return run_task(ctx, job, hb)
 
 
+def intel_followup(ctx, job, hb):
+    from ..agents.market import followup
+    return followup(ctx, job, hb)
+
+
 HANDLERS = {
     "agent_task": agent_task,
+    "intel_followup": intel_followup,
     "ingest_asset": ingest_asset,
     "auto_edit": auto_edit,
     "render": render,

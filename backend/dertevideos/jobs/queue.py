@@ -29,14 +29,14 @@ class JobQueue:
         self.lease_seconds = lease_seconds
 
     def enqueue(self, type_: str, payload: dict, *, project_id: str | None = None, owner_id: str | None = None,
-                priority: int = 0, max_attempts: int = 3) -> str:
+                priority: int = 0, max_attempts: int = 3, run_after: str | None = None) -> str:
         jid = new_id("job_")
         now = now_iso()
         self.db.insert("jobs", {
             "id": jid, "project_id": project_id, "owner_id": owner_id, "type": type_, "status": "queued",
             "priority": priority, "payload_json": dumps(payload), "result_json": "{}", "progress": 0,
             "stage": "en cola", "attempts": 0, "max_attempts": max_attempts, "error": None,
-            "run_after": now, "locked_by": None, "locked_at": None, "created_at": now,
+            "run_after": run_after or now, "locked_by": None, "locked_at": None, "created_at": now,
             "started_at": None, "finished_at": None,
         })
         return jid

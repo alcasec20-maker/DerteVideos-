@@ -35,7 +35,7 @@ function toast(msg, kind = "", action) {
 /* ------------------------------------------------------------------ routing */
 function route() {
   const h = location.hash.replace(/^#\/?/, "");
-  const parts = h.split("/");
+  const parts = h.split("?")[0].split("/");
   return { name: parts[0] || "home", id: parts[1], tab: parts[2] };
 }
 window.addEventListener("hashchange", () => { closeSheet(true); load().then(() => window.scrollTo(0, 0)).catch((e) => toast(e.message, "err")); });
@@ -58,7 +58,7 @@ async function load() {
     S.projects = await api("/api/projects");
   } else {
     S.p = null;
-    if (!["home", "create", "projects", "production", "watch", "library", "settings", "providers"].includes(r.name)) r.name = "home";
+    if (!["home", "create", "projects", "production", "watch", "library", "settings", "providers", "intel"].includes(r.name)) r.name = "home";
     await loadProdView(r);
   }
   S.notes = await api("/api/notifications").catch(() => S.notes || []);

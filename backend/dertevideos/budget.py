@@ -21,7 +21,7 @@ def get_settings(ctx, user_id: str) -> dict:
     r = ctx.db.one("SELECT * FROM budget_settings WHERE user_id=?", (user_id,))
     caps = {**DEFAULT_PROVIDER_CAPS_EUR, **(loads(r["provider_caps_json"]) if r else {})}
     return {"monthly_eur": r["monthly_eur"] if r else float(costs.prices()["monthly_budget_eur"]),
-            "per_production_eur": r["per_production_eur"] if r else 35.0,
+            "per_production_eur": r["per_production_eur"] if r else 50.0,
             "provider_caps_eur": caps,
             "allow_video_generation": bool(r["allow_video_generation"]) if r else True,
             "preproduction_eur": (r["preproduction_eur"] if r and "preproduction_eur" in r.keys() else 2.0) if r else 2.0,

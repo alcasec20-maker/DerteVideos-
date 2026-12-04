@@ -37,6 +37,14 @@ runtime.PROVIDER_FACTORY = lambda creds: runtime.Providers(
     sources=[tp.LocalSource("wikimedia", ("image",), files), tp.LocalSource("pexels", ("video", "image"), files)],
     generators={"image": tp.FakeImageGen()})
 
+from dertevideos.providers import market as msrc  # noqa: E402
+_yt = tp.FakeYouTube()
+msrc.SOURCE_FACTORY = lambda db, creds: {"youtube": _yt, "wikimedia": tp.FakeWiki()}
+
+from dertevideos.providers import market as msrc  # noqa: E402
+_yt = tp.FakeYouTube()
+msrc.SOURCE_FACTORY = lambda db, creds: {"youtube": _yt, "wikimedia": tp.FakeWiki()}
+
 ctx = build_context()
 
 

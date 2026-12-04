@@ -19,18 +19,19 @@ import traceback
 from ..db import dumps, loads, new_id, now_iso
 from ..planner import costs
 from ..planner.interpret import parse_request
-from . import art, workers
+from . import art, market, workers
 from .runtime import AGENT_LABELS, BlockerError, Runtime, availability, build_providers
 from ..credentials import Credentials
 
 TASK_FUNCS = {
+    "market_intelligence": market.market_intelligence, "market_approval": market.market_approval,
     "art_direction": art.art_direction, "art_approval": art.art_approval, "visual_bible": art.visual_bible,
     "director": workers.director, "research": workers.researcher, "script": workers.scriptwriter,
     "retention": workers.retention, "storyboard": workers.cinematographer, "qc_review": workers.qc_review,
     "narration": workers.narrator, "visuals": workers.assets, "render": workers.editor, "music": workers.sound,
     "assemble": workers.assemble, "delivery": workers.delivery,
 }
-AGENT_OF = {"art_direction": "art_director", "art_approval": "art_director", "visual_bible": "art_director",
+AGENT_OF = {"market_intelligence": "intelligence", "market_approval": "intelligence", "art_direction": "art_director", "art_approval": "art_director", "visual_bible": "art_director",
             "director": "director", "research": "researcher", "script": "scriptwriter", "retention": "retention",
             "storyboard": "cinematographer", "qc_review": "qc", "narration": "narrator", "visuals": "assets",
             "render": "editor", "music": "sound", "assemble": "editor", "delivery": "delivery"}
@@ -100,7 +101,10 @@ def create_production(ctx, owner_id: str, project_id: str, command: str, *, budg
                                   "created_at": now, "updated_at": now, "finished_at": None})
     # Text pre-production (research, script) runs while the user reviews the visual proposals;
     # nothing visual or paid beyond sketches happens before explicit style approval.
-    add_task(ctx, pid, "director", [])
+    # Derte Intelligence first: nothing beyond the (separately capped) analysis is spent before approval.
+    add_task(ctx, pid, "market_intelligence", [])
+    add_task(ctx, pid, "market_approval", ["market_intelligence"])
+    add_task(ctx, pid, "director", ["market_approval"])
     add_task(ctx, pid, "research", ["director"])
     add_task(ctx, pid, "script", ["research"])
     add_task(ctx, pid, "retention", ["script"])
@@ -193,17 +197,21 @@ def advance(ctx, pid: str) -> None:
             ctx.db.notify(prod["owner_id"], "production_done", "Documental terminado",
                           "Tu producción está lista para ver y descargar.", link=f"/#/production/{pid}")
         return
-    art_ok = (loads(ctx.db.one("SELECT state_json FROM productions WHERE id=?", (pid,))["state_json"]).get("art") or {}).get("status") == "approved"
+    st = loads(ctx.db.one("SELECT state_json FROM productions WHERE id=?", (pid,))["state_json"])
+    art_ok = (st.get("art") or {}).get("status") == "approved"
+    market_ok = (st.get("market") or {}).get("status") == "approved"
     for t in tasks:
         if t["status"] != "pending":
             continue
         if t["key"] == "art_approval" and not art_ok:
             continue               # mandatory creative approval gate
+        if t["key"] == "market_approval" and not market_ok:
+            continue               # mandatory commercial approval gate (no paid audiovisual work before it)
         deps = loads(t["deps_json"], [])
         if all(status.get(d) in ("done", "skipped") for d in deps):
             n = ctx.db.execute("UPDATE production_tasks SET status='queued' WHERE id=? AND status='pending'", (t["id"],))
             if n:
-                prio = 9 if t["key"] in ("director", "art_direction") else 8 if t["key"] in (
+                prio = 9 if t["key"] in ("director", "art_direction", "market_intelligence", "market_approval") else 8 if t["key"] in (
                     "research", "script", "retention", "storyboard", "qc_review", "art_approval", "visual_bible") else 6
                 jid = ctx.queue.enqueue("agent_task", {"task_id": t["id"]}, project_id=prod["project_id"], owner_id=prod["owner_id"],
                                         priority=prio, max_attempts=MAX_TASK_ATTEMPTS)
@@ -226,7 +234,7 @@ def run_task(ctx, job: dict, hb) -> dict:
     rt = Runtime(ctx, t["production_id"])
     task = {**t, "input": loads(t["input_json"]), "attempts": t["attempts"] + 1}
     fn = TASK_FUNCS[_kind(t["key"])]
-    if _kind(t["key"]) != "art_approval":
+    if _kind(t["key"]) not in ("art_approval", "market_approval"):
         rt.event("task_started", AGENT_LABELS.get(t["agent"], t["agent"]) + f": {t['key']}", scene=t["scene"], agent=t["agent"], task=t["key"])
     try:
         out = fn(rt, task, hb)
@@ -282,6 +290,16 @@ def cancel(ctx, pid: str) -> None:
         if t["job_id"]:
             ctx.queue.cancel(t["job_id"])
     ctx.db.execute("UPDATE production_tasks SET status='cancelled' WHERE production_id=? AND status IN ('queued','running','pending')", (pid,))
+
+
+def _market_view(ctx, pid: str, m: dict) -> dict:
+    out = {k: m.get(k) for k in ("round", "status", "analysis_id", "score", "recommendation", "approved", "feedback")}
+    if m.get("analysis_id"):
+        r = ctx.db.one("SELECT report_json FROM market_analyses WHERE id=?", (m["analysis_id"],))
+        out["report"] = loads(r["report_json"]) if r else None
+    out["history"] = ctx.db.all("SELECT id, round, score, recommendation, decision, created_at FROM market_analyses "
+                                "WHERE production_id=? ORDER BY created_at", (pid,))
+    return out
 
 
 def overview(ctx, pid: str) -> dict:
@@ -383,6 +401,7 @@ def overview(ctx, pid: str) -> dict:
         "progress": round(prog, 4), "tasks": tasks, "agents": list(agents.values()), "scenes": scene_view,
         "art": {k: art_state.get(k) for k in ("round", "status", "analysis", "proposals", "approved", "feedback", "reference")},
         "art_history": len(art_state.get("history") or []), "visual_bible": loads(prod["spec_json"]).get("visual_bible"),
+        "market": _market_view(ctx, pid, state.get("market") or {}),
         "events": events, "last_event_id": events[0]["id"] if events else 0,
         "music": {"status": st_by_key.get("music", {}).get("status"), "tracks": [{"mood": t.get("mood"), "scenes": t.get("scenes"),
                   "procedural": t.get("procedural"), "silence": t.get("silence")} for t in outs.get("music", {}).get("tracks", [])]},

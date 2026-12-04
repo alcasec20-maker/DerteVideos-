@@ -78,7 +78,15 @@ def check_runway(k: str | None = None) -> dict:
             "error": None if ok else r.text[:200]}
 
 
-CHECKS = {"anthropic": check_anthropic, "openai": check_openai, "pixabay": check_pixabay,
+def check_youtube(k: str | None = None) -> dict:
+    k = k or _env("YOUTUBE_API_KEY")
+    # i18nRegions costs 1 quota unit (of 10,000/day): effectively free.
+    r = requests.get("https://www.googleapis.com/youtube/v3/i18nRegions", timeout=T, params={"part": "snippet", "hl": "es", "key": k})
+    ok = r.status_code == 200
+    return {"ok": ok, "status": r.status_code, "error": None if ok else redact(r.text[:200])}
+
+
+CHECKS = {"youtube": check_youtube, "anthropic": check_anthropic, "openai": check_openai, "pixabay": check_pixabay,
           "elevenlabs": check_elevenlabs, "runway": check_runway}
 
 

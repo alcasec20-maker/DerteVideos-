@@ -43,9 +43,14 @@ const dur = (s) => { if (s == null) return "—"; s = Math.round(s); const m = M
 const elapsed = (a, b) => { const s = Math.max(0, ((b ? new Date(b) : new Date()) - new Date(a)) / 1000); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
   return h ? `${h} h ${m} min` : m ? `${m} min` : `${Math.round(s)} s`; };
 
+
 const PSTATUS = { planning: ["info", "Planificando"], running: ["info", "En producción"], assembling: ["info", "Montaje final"], needs_input: ["warn", "Necesita tu intervención"],
   completed: ["ok", "Terminado"], failed: ["err", "Error"], cancelled: ["", "Cancelado"], paused: ["", "En pausa"] };
 function prodStatus(p) {
+  const mk = p.market_status || p.market?.status;
+  if (["running", "planning"].includes(p.status) && mk === "awaiting") return ["ai-c", "Revisa el análisis de mercado"];
+  if (["running", "planning"].includes(p.status) && ["running", "queued"].includes(mk)) return ["ai-c", "Análisis de mercado"];
+  if (p.status === "cancelled" && mk === "rejected") return ["", "Descartado tras el análisis"];
   const art = p.art_status || p.art?.status;
   if (["running", "planning"].includes(p.status) && art === "awaiting") return ["ai-c", "Elige el estilo visual"];
   if (["running", "planning"].includes(p.status) && ["generating", "queued"].includes(art)) return ["ai-c", "Dirección artística"];
@@ -53,7 +58,7 @@ function prodStatus(p) {
 }
 
 /* ------------------------------------------------------------------ shell */
-function isProdView() { return ["home", "create", "projects", "production", "watch", "library", "settings", "providers"].includes(S.view); }
+function isProdView() { return ["home", "create", "projects", "production", "watch", "library", "settings", "providers", "intel"].includes(S.view); }
 function prodActive() { return ["production", "home"].includes(S.view) && S.prod && ["planning", "running", "assembling"].includes(S.prod.production.status); }
 
 const NAV = [["home", "Inicio", "#/"], ["projects", "Proyectos", "#/projects"], ["create", "Crear", "#/create"], ["library", "Biblioteca", "#/library"], ["settings", "Ajustes", "#/settings"]];
@@ -70,6 +75,7 @@ function appShell(v) {
       <div class="brand"><div class="brand-mark"></div><div>DerteVideos<small>AI Cinema Studio</small></div></div>
       <a class="btn primary block side-create" href="#/create">${icon("film")}Nueva producción</a>
       ${NAV.filter(([k]) => k !== "create").map(([k, l, h]) => `<a class="side-link ${navActive(k) ? "active" : ""}" href="${h}">${icon(k)}${l}</a>`).join("")}
+      <a class="side-link ${S.view === "intel" ? "active" : ""}" href="#/intel">${icon("brain")}Inteligencia</a>
       <a class="side-link ${["editor", "project", "projects-legacy"].includes(S.view) ? "active" : ""}" href="#/editor">${icon("scissors")}Editor avanzado</a>
       ${(S.prodsSide || []).length ? `<div class="side-label">Recientes</div>` + S.prodsSide.slice(0, 5).map((p) => `<a class="side-link" href="#/${p.status === "completed" ? "watch" : "production"}/${p.id}" title="${esc(p.title || p.command)}">${icon("film", "sm")}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.title || p.command)}</span></a>`).join("") : ""}
       <div class="side-foot">${esc(S.user.email)}<br><span class="dim">Atajos: <kbd>N</kbd> nueva · <kbd>L</kbd> biblioteca · <kbd>P</kbd> proyectos</span></div>
@@ -150,12 +156,15 @@ async function loadProdView(r) {
     [S.lib, S.acq] = await Promise.all([api(`/api/library?q=${q}&kind=${k}&limit=48`), api("/api/acquisitions")]);
   } else if (v === "settings") {
     [S.provs, S.budget] = await Promise.all([api("/api/providers"), api("/api/budget")]);
+  } else if (v === "intel") {
+    await loadIntel();
   }
+  if (v === "watch") S.perf = await api(`/api/productions/${r.id}/performance`).catch(() => null);
   if (S.prods) S.prodsSide = S.prods.slice(0, 5);
 }
 
 function prodView() {
-  return { home: homeView, create: createView, projects: projectsView, production: productionView, watch: watchView, library: libraryView, settings: settingsView }[S.view]();
+  return { home: homeView, create: createView, projects: projectsView, production: productionView, watch: watchView, library: libraryView, settings: settingsView, intel: intelView }[S.view]();
 }
 
 /* ------------------------------------------------------------------ live events (SSE) */
@@ -174,7 +183,11 @@ function liveDisconnect() { if (es) { es.close(); es = null; esFor = null; } }
 function updateLiveDot() { const d = $("#livedot"); if (d) d.className = "live-dot" + (S.live?.connected ? " on" : ""); }
 async function liveRefresh() {
   if (S.view !== "production" || !S.prod) return;
-  try { S.prod = await api(`/api/productions/${S.prod.production.id}`); } catch { return; }
+  let next;
+  try { next = await api(`/api/productions/${S.prod.production.id}`); } catch { return; }
+  const strip = (o) => JSON.stringify({ ...o, production: { ...o.production, updated_at: null } });
+  if (strip(next) === strip(S.prod)) return;      // nothing changed: don't disturb reading/scrolling
+  S.prod = next;
   softRender();
 }
 /* Re-render without interrupting playback, typing or an open sheet */
@@ -221,7 +234,7 @@ function homeView() {
         <span class="dim" style="font-size:12px">Comprobar conexión en Ajustes</span></a>
       <a class="tile" href="#/library"><span class="k">${icon("library", "sm")}Biblioteca</span><span class="v">${S.lib?.stats?.n ?? 0} <small>recursos</small></span>
         <span class="dim" style="font-size:12px">Ahorro ${money(S.lib?.stats?.saved_usd)}</span></a>
-      <a class="tile" href="#/projects"><span class="k">${icon("projects", "sm")}Producciones</span><span class="v">${prods.length}</span><span class="dim" style="font-size:12px">${done.length} terminadas</span></a>
+      <a class="tile" href="#/intel"><span class="k">${icon("brain", "sm")}Inteligencia</span><span class="v">${prods.filter((p) => p.market_score != null).length} <small>análisis</small></span><span class="dim" style="font-size:12px">Mercado, previsiones y resultados reales</span></a>
     </section>
     ${lib.length ? `<section class="section"><div class="section-head"><h2>Biblioteca</h2><a href="#/library">Abrir</a></div><div class="gallery">${lib.slice(0, 4).map(libTile).join("")}</div></section>` : ""}`,
   };
@@ -251,7 +264,7 @@ const SUGGEST = ["Crea un documental cinematográfico de 15 minutos sobre la ca�
 const STYLES = ["Automático", "Cinematográfico realista", "Reconstrucción histórica", "Ilustración histórica", "Animación 3D", "Anime", "Motion graphics", "Documental clásico"];
 function createDefaults() {
   const b = S.budget || {};
-  return { cmd: S.draft || "", dur: 900, res: "4k", aspect: "16:9", lang: "es-ES", style: "Automático", budget: Math.round(b.default_production_budget_usd || 37), burn: false, fps: 24, crf: 17 };
+  return { cmd: S.draft || "", dur: 660, res: "4k", aspect: "16:9", lang: "es-ES", style: "Automático", budget: Math.round(b.default_production_budget_usd || 37), burn: false, fps: 24, crf: 17 };
 }
 function createView() {
   const O = S.cr || (S.cr = createDefaults());
@@ -264,11 +277,11 @@ function createView() {
       <div class="prompt-box"><div class="in">
         <label class="sr" for="pcmd">Instrucción</label>
         <textarea id="pcmd" maxlength="6000" placeholder="Crea un documental cinematográfico de 15 minutos sobre la caída del Imperio romano.">${esc(O.cmd)}</textarea>
-        <div class="prompt-foot"><span>${icon("wand", "sm")} Primero verás 3 estilos visuales para elegir</span><span id="ccount">${O.cmd.length}/6000</span></div>
+        <div class="prompt-foot"><span>${icon("brain", "sm")} Primero: análisis de mercado y previsión de audiencia</span><span id="ccount">${O.cmd.length}/6000</span></div>
       </div></div>
       <div class="chips suggest">${SUGGEST.map((s) => `<button class="chip" data-sug="${esc(s)}">${esc(s)}</button>`).join("")}</div>
       <div class="opt-group"><div class="lbl">Duración</div>
-        <div class="chips">${[[120, "2 min"], [300, "5 min"], [600, "10 min"], [900, "15 min"]].map(([v, l]) => `<button class="chip ${O.dur === v ? "on" : ""}" data-set="dur" data-v="${v}">${l}</button>`).join("")}</div></div>
+        <div class="chips">${[[300, "5 min"], [600, "10 min"], [660, "11 min"], [720, "12 min"], [900, "15 min"]].map(([v, l]) => `<button class="chip ${O.dur === v ? "on" : ""}" data-set="dur" data-v="${v}">${l}</button>`).join("")}</div></div>
       <div class="grid g2" style="margin-top:18px">
         <div><div class="opt-group" style="margin:0"><div class="lbl">Resolución</div>${seg("res", [["1080p", "1080p"], ["4k", "4K"]], O.res)}</div></div>
         <div><div class="opt-group" style="margin:0"><div class="lbl">Formato</div>${seg("aspect", [["16:9", "16:9"], ["9:16", "9:16"], ["1:1", "1:1"]], O.aspect)}</div></div>
@@ -280,14 +293,14 @@ function createView() {
         <label class="list-row" style="margin:0;cursor:pointer"><span class="lic">${icon("edit", "sm")}</span><span class="grow t">Subtítulos incrustados</span>
           <span class="toggle"><input type="checkbox" id="cburn" ${O.burn ? "checked" : ""}><span></span></span></label>
         <div class="list-row"><span class="lic">${icon("sparkle", "sm")}</span><span class="grow"><span class="t" style="display:block">Modo autónomo</span>
-          <span class="s" style="display:block;white-space:normal">Solo te pediremos aprobar el estilo visual y, si hiciera falta, credenciales o presupuesto.</span></span><span class="pill ok">Activo</span></div>
+          <span class="s" style="display:block;white-space:normal">Solo te pediremos aprobar el análisis de mercado y el estilo visual (y, si hiciera falta, credenciales o presupuesto).</span></span><span class="pill ok">Activo</span></div>
       </div>
       <details class="adv"><summary>Opciones avanzadas ${icon("chev", "sm")}</summary><div class="body grid g2">
         <div class="field"><label for="cfps">Fotogramas por segundo</label><select id="cfps">${[24, 25, 30].map((f) => `<option ${O.fps === f ? "selected" : ""}>${f}</option>`).join("")}</select></div>
         <div class="field"><label for="ccrf">Calidad de compresión (CRF, menor = mejor)</label><select id="ccrf">${[[15, "15 · máster"], [17, "17 · muy alta"], [19, "19 · alta"], [22, "22 · ligera"]].map(([v, l]) => `<option value="${v}" ${O.crf === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
       </div></details>
       <div class="estimate" id="estbox">${estimateBox(S.crEst)}</div>
-      <div class="sticky-cta"><button class="btn primary xl block" id="pgo" ${S.creating ? 'aria-busy="true" disabled' : ""}>${icon("film")}${S.creating ? "Iniciando…" : "Iniciar producción"}</button></div>
+      <div class="sticky-cta"><button class="btn primary xl block" id="pgo" ${S.creating ? 'aria-busy="true" disabled' : ""}>${icon("brain")}${S.creating ? "Iniciando…" : "Analizar e iniciar producción"}</button></div>
     </div>`,
   };
 }
@@ -364,7 +377,7 @@ function projectsView() {
   const f = S.pfilter || "all";
   const all = S.prods || [];
   const match = (p) => f === "all" || (f === "active" && ["planning", "running", "assembling"].includes(p.status)) || (f === "done" && p.status === "completed")
-    || (f === "attention" && (["needs_input", "failed"].includes(p.status) || p.art_status === "awaiting"));
+    || (f === "attention" && (["needs_input", "failed"].includes(p.status) || p.art_status === "awaiting" || p.market_status === "awaiting"));
   const list = all.filter(match);
   return {
     title: "Proyectos",
@@ -389,7 +402,7 @@ function bindProjects() {
 }
 
 /* ------------------------------------------------------------------ PRODUCTION: art direction + live studio */
-const AGENTS = [["art_director", "Dirección artística", "palette"], ["director", "Dirección", "target"], ["researcher", "Investigación", "book"], ["scriptwriter", "Guion", "pen"],
+const AGENTS = [["intelligence", "Derte Intelligence", "brain"], ["art_director", "Dirección artística", "palette"], ["director", "Dirección", "target"], ["researcher", "Investigación", "book"], ["scriptwriter", "Guion", "pen"],
   ["cinematographer", "Dirección cinematográfica", "camera"], ["assets", "Recursos audiovisuales", "image"], ["generator", "Generación visual", "sparkle"],
   ["animator", "Animación", "layers"], ["narrator", "Narración", "mic"], ["sound", "Música", "music"], ["editor", "Edición", "scissors"],
   ["retention", "Retención", "brain"], ["qc", "Control de calidad", "shield"]];
@@ -412,7 +425,11 @@ const mediaUrl = (id, key) => `/api/productions/${id}/media/${String(key).replac
 function productionView() {
   const o = S.prod;
   const title = esc(o.spec?.director?.title || "Nueva producción");
-  const art = o.art || {};
+  const art = o.art || {}, mk = o.market || {};
+  if (["running", "queued", "awaiting"].includes(mk.status) && o.production.status !== "cancelled")
+    return { title: esc(mk.report?.topic || "Análisis de mercado"), back: "#/projects", wide: true, html: marketView(o) };
+  if (!mk.status && !o.scenes.length && o.tasks.some((t) => t.key === "market_intelligence" && t.status !== "done") && o.production.status !== "cancelled")
+    return { title: "Análisis de mercado", back: "#/projects", wide: true, html: marketView(o) };
   if (["generating", "queued", "awaiting"].includes(art.status) && o.production.status !== "cancelled") return { title, back: "#/projects", wide: true, html: artView(o) };
   return { title, back: "#/projects", wide: true, actions: `<span id="livedot" class="live-dot ${S.live?.connected ? "on" : ""}"><i></i>En directo</span>`, html: studioView(o) };
 }
@@ -542,7 +559,7 @@ function studioView(o) {
 function taskLabel(t) {
   const m = t.key.match(/^scene:(\d+):(\w+)/);
   const base = { narration: "Narración", visuals: "Recursos", render: "Render" };
-  const names = { director: "Dirección", research: "Investigación", script: "Guion", retention: "Retención", art_direction: "Dirección artística", art_approval: "Aprobación de estilo",
+  const names = { market_intelligence: "Análisis de mercado", market_approval: "Aprobación comercial", director: "Dirección", research: "Investigación", script: "Guion", retention: "Retención", art_direction: "Dirección artística", art_approval: "Aprobación de estilo",
     visual_bible: "Biblia visual", storyboard: "Storyboard", qc_review: "Revisión editorial", music: "Música", assemble: "Montaje final", delivery: "Entrega" };
   return (m ? `${base[m[2]]} esc. ${m[1]}` : names[t.key] || t.key) + (t.stage ? ` — ${t.stage}` : "");
 }
@@ -743,8 +760,9 @@ function watchView() {
           ${o.visual_bible ? `<button class="list-row" id="bible"><span class="grow t">Biblia visual · ${esc(o.visual_bible.style_name)}</span>${icon("chev", "chev sm")}</button>` : ""}
           ${q.visual_review ? `<div class="list-row"><span class="grow t">Revisión visual IA</span><span class="val">${q.visual_review.quality}/5${q.visual_review.ai_artifacts ? " · posibles artefactos" : ""}</span></div>` : ""}
         </div></section>
+      ${performanceBlock(S.perf, o)}
       <section class="section"><div class="section-head"><h2>Publicación</h2></div>
-        <div class="list"><div class="list-row"><span class="lic">${icon("yt", "sm")}</span><span class="grow"><span class="t" style="display:block">YouTube</span><span class="s" style="display:block;white-space:normal">Publicación automática aún no implementada. Descarga el vídeo, la miniatura y los metadatos para subirlo.</span></span><span class="pill">Próximamente</span></div></div></section>
+        <div class="list"><div class="list-row"><span class="lic">${icon("yt", "sm")}</span><span class="grow"><span class="t" style="display:block">YouTube</span><span class="s" style="display:block;white-space:normal">La subida automática aún no está implementada: descarga el vídeo, la miniatura y los metadatos, súbelo y vincula el enlace arriba para el seguimiento.</span></span><span class="pill">Próximamente</span></div></div></section>
       ${(q.notes || []).length ? `<details class="adv"><summary>Notas de calidad (${q.notes.length}) ${icon("chev", "sm")}</summary><div class="body"><ul class="muted" style="padding-left:18px;margin:0;font-size:13.5px">${q.notes.map((n) => `<li>${esc(n.message)}</li>`).join("")}</ul></div></details>` : ""}
     </div>`,
   };
@@ -867,6 +885,7 @@ function settingsView() {
       <div class="dim" style="font-size:12.5px;margin-top:8px">La comprobación usa endpoints gratuitos y no consume créditos. Las claves nunca se muestran.</div></section>
     <section class="section"><div class="section-head"><h2>Cuenta</h2></div>
       <div class="list"><div class="list-row"><span class="lic">${icon("user", "sm")}</span><span class="grow t">${esc(S.user.email)}</span></div>
+        <a class="list-row" href="#/intel"><span class="lic">${icon("brain", "sm")}</span><span class="grow"><span class="t" style="display:block">Inteligencia de mercado</span><span class="s" style="display:block">Canal, YouTube Analytics, pesos y RPM</span></span>${icon("chev", "chev sm")}</a>
         <button class="list-row" id="install"><span class="lic">${icon("download", "sm")}</span><span class="grow"><span class="t" style="display:block">Instalar en iPhone o iPad</span><span class="s" style="display:block">Safari → Compartir → Añadir a pantalla de inicio</span></span>${icon("chev", "chev sm")}</button>
         <button class="list-row" id="logout"><span class="lic">${icon("logout", "sm")}</span><span class="grow t" style="color:var(--red)">Cerrar sesión</span></button></div></section>
     <details class="adv"><summary>Ajustes avanzados ${icon("chev", "sm")}</summary><div class="body">
@@ -921,8 +940,9 @@ function providerSheet(p) {
 function bindProdView() {
   if (S.view === "create") bindCreate();
   else if (S.view === "projects") bindProjects();
-  else if (S.view === "production") { if ($(".ad-grid")) bindArt(); else bindStudio(); }
-  else if (S.view === "watch") { const b = $("#bible"); if (b) b.onclick = bibleSheet; }
+  else if (S.view === "production") { if ($(".intel-hero") || $(".intel-wait")) bindMarket(); else if ($(".ad-grid")) bindArt(); else bindStudio(); }
+  else if (S.view === "watch") { const b = $("#bible"); if (b) b.onclick = bibleSheet; bindPerformance(S.prod.production.id); }
+  else if (S.view === "intel") bindIntel();
   else if (S.view === "library") bindLibrary();
   else if (S.view === "settings") bindSettings();
 }

@@ -516,3 +516,66 @@ th { color: var(--text-3); font-weight: 500; font-size: 12px; text-transform: up
 .auth-card .field label { color: var(--text-2); }
 @media (min-width: 1100px) { .studio .ctx .agents { grid-template-columns: 1fr 1fr; } }
 .agent .nm { overflow-wrap: anywhere; }
+
+/* ---------- Derte Intelligence ---------- */
+.orb.ai { width: 64px; height: 64px; border-radius: 22px; display: grid; place-items: center; color: #fff; margin: 0 auto 14px;
+  background: linear-gradient(135deg, #7C5CF0, var(--lilac)); box-shadow: 0 16px 50px rgba(167, 139, 250, .35); }
+.orb.ai.sm { width: 48px; height: 48px; border-radius: 16px; margin: 0; flex: none; }
+.intel-wait { text-align: center; padding: 40px 12px; max-width: 520px; margin: 0 auto; }
+.intel-wait h2 { font-size: 24px; font-weight: 750; margin: 6px 0 8px; letter-spacing: -.02em; }
+.intel-intro { display: flex; gap: 14px; align-items: center; }
+.intel-intro h2 { font-size: 20px; font-weight: 700; }
+.intel-intro p { margin: 4px 0 0; font-size: 14px; }
+.intel-hero { display: flex; gap: 18px; align-items: center; margin-bottom: 16px; }
+.intel-hero h2 { font-size: 24px; font-weight: 750; letter-spacing: -.02em; margin-top: 4px; }
+@media (max-width: 420px) { .intel-hero { flex-direction: column; align-items: flex-start; } }
+.intel-grid { display: grid; gap: 14px; }
+@media (min-width: 1000px) { .intel-grid { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; } }
+.dscore { --p: 0; flex: none; border-radius: 50%; display: grid; place-items: center; position: relative;
+  background: conic-gradient(var(--lilac) calc(var(--p) * 1%), var(--orange) calc(var(--p) * 1%), rgba(255, 255, 255, .08) calc(var(--p) * 1%)); }
+.dscore::before { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: var(--bg); }
+.dscore > div { position: relative; text-align: center; line-height: 1; }
+.dscore b { font-size: 34px; font-weight: 800; letter-spacing: -.03em; display: block; }
+.dscore span { font-size: 10.5px; color: var(--text-2); letter-spacing: .04em; text-transform: uppercase; }
+.dmini { --p: 0; width: 40px; height: 40px; border-radius: 50%; flex: none; display: grid; place-items: center; font-size: 13px; font-weight: 750;
+  background: radial-gradient(closest-side, var(--surface) 76%, transparent 78% 100%), conic-gradient(var(--lilac) calc(var(--p) * 1%), rgba(255, 255, 255, .08) 0); }
+.chart { margin: 4px 0 0; position: relative; }
+.chart-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+.chart .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
+.chart .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+.seg.sm { display: inline-grid; } .seg.sm button { min-height: 30px; font-size: 12.5px; padding: 0 10px; }
+.chart svg { width: 100%; height: auto; display: block; touch-action: pan-y; }
+.chart .grid { stroke: rgba(255, 255, 255, .06); }
+.chart .ax { fill: var(--text-3); font-size: 11px; font-family: var(--font); }
+.chart .band { fill: rgba(167, 139, 250, .12); }
+.chart .act { fill: var(--green); stroke: var(--bg); stroke-width: 2; }
+.chart .cursor { stroke: rgba(255, 255, 255, .35); stroke-dasharray: 3 3; }
+.chart .tip { position: absolute; top: 40px; width: 150px; padding: 8px 10px; border-radius: 12px; background: var(--glass-strong);
+  -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); border: 1px solid var(--hairline-2); font-size: 12px; pointer-events: none; box-shadow: var(--shadow-lg); }
+.chart .tip span { display: flex; justify-content: space-between; color: var(--text-2); } .chart .tip > b { display: block; margin-bottom: 4px; }
+.chart figcaption { font-size: 12px; color: var(--text-3); margin-top: 6px; }
+.htable { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin-top: 12px; }
+.htable > div { background: var(--elevated); border-radius: 12px; padding: 8px 6px; text-align: center; min-width: 0; }
+.htable span { display: block; font-size: 11px; color: var(--text-3); } .htable b { display: block; font-size: 15px; margin: 2px 0; }
+.htable small { display: block; font-size: 10.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reasons { margin: 10px 0 0; padding-left: 18px; color: var(--text-2); font-size: 13px; line-height: 1.5; }
+.reasons.big { font-size: 14.5px; color: var(--text); }
+.comp-list { display: grid; gap: 6px; }
+@media (min-width: 900px) { .comp-list { grid-template-columns: 1fr 1fr; } }
+.comp { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 30px; gap: 10px; align-items: center; text-align: left; min-height: 52px;
+  background: var(--surface); border: 1px solid var(--hairline); border-radius: 14px; padding: 8px 12px; color: var(--text); font-size: 14px; }
+.comp .nm small { display: block; color: var(--text-3); font-size: 11.5px; }
+.comp .bar { height: 6px; border-radius: 3px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+.comp .bar i { display: block; height: 100%; background: var(--orange); border-radius: 3px; } .comp .bar i.ai { background: var(--lilac); }
+.comp b { text-align: right; font-variant-numeric: tabular-nums; }
+.wrow { display: grid; grid-template-columns: minmax(0, 1fr) 110px 30px; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--hairline); }
+.wrow small { display: block; color: var(--text-3); font-size: 11.5px; font-weight: 400; }
+.wrow output { text-align: right; font-variant-numeric: tabular-nums; }
+.sh { font-size: 15px; margin: 18px 0 8px; }
+pre.method { white-space: pre-wrap; font-family: var(--font); font-size: 13px; color: var(--text-2); line-height: 1.55; margin: 0 0 12px; }
+.glass { background: var(--glass-strong); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); border: 1px solid var(--hairline-2); box-shadow: var(--shadow-lg); }
+.feedback textarea { min-height: 44px; }
+.htable { grid-template-columns: repeat(5, minmax(66px, 1fr)); overflow-x: auto; scrollbar-width: none; }
+.htable b { font-size: 14px; }
+@media (max-width: 899px) { .feedback { position: static; margin-bottom: 8px; } }
+.intel-grid > * { min-width: 0; } .surface { min-width: 0; }

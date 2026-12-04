@@ -23,7 +23,7 @@ AGENT_BUDGET_SHARE = {
 }
 
 AGENT_LABELS = {
-    "art_director": "Dirección artística",
+    "intelligence": "Derte Intelligence", "art_director": "Dirección artística",
     "director": "01 Director General", "researcher": "02 Investigador", "scriptwriter": "03 Guionista",
     "cinematographer": "04 Director cinematográfico", "assets": "05 Recursos audiovisuales", "generator": "06 Generador IA",
     "animator": "07 Animación y 3D", "narrator": "08 Narrador", "sound": "09 Música y sonido", "editor": "10 Editor",
@@ -129,6 +129,11 @@ class Runtime:
         return float(self.ctx.db.one(sql, tuple(params))["s"])
 
     def agent_cap(self, agent: str) -> float:
+        if agent == "intelligence":     # independent, configurable market-analysis budget
+            from .. import budget as bmod
+            from . import market
+            fx = bmod.get_settings(self.ctx, self.owner)["eur_usd"]
+            return min(self.budget, market.get_settings(self.ctx, self.owner)["analysis_eur"] * fx)
         if agent == "art_director":     # independent, configurable pre-production budget
             from .. import budget as bmod
             st = bmod.get_settings(self.ctx, self.owner)

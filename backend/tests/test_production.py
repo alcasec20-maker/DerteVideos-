@@ -40,9 +40,11 @@ class FakeLLM(LLM):
 
     def __init__(self):
         self.calls = []
+        self.prompts = {}
 
     def structured(self, *, system, prompt, schema, tool, heavy=False, max_tokens=8000, images=None):
         self.calls.append(tool)
+        self.prompts[tool] = prompt
         u = LLMUsage("claude-opus-5-5" if heavy else "claude-sonnet-5-5", 1200, 600)
         if tool == "production_spec":
             return {"title": "La caída de Roma", "logline": "x", "duration_s": 30, "audience": "general",
@@ -87,6 +89,25 @@ class FakeLLM(LLM):
         if tool == "scene_modification":
             return {"understood": "más oscura", "change_narration": False, "new_narration": "", "change_visuals": False, "shots": [],
                     "grade": "cold_dramatic", "camera_speed": "slower", "transition_out": "keep", "affected": ["etalonaje", "cámara"]}, u
+        if tool == "research_plan":
+            return {"topic": "Caída del Imperio romano", "queries_primary": ["caída del imperio romano documental", "fin de roma"],
+                    "queries_secondary": ["roma antigua"], "wikipedia_term": "Caída del Imperio romano de Occidente",
+                    "wikipedia_term_en": "Fall of the Western Roman Empire", "niche": "historia"}, u
+        if tool == "market_report":
+            return {"summary": "Tema con demanda estable.", "audience": {"profile": "aficionados a la historia", "language": "español",
+                                                                          "geography": "España y Latinoamérica (estimación cualitativa)"},
+                    "assessments": {k: "valoración" for k in ("trend", "demand", "competition", "saturation", "similar_performance",
+                                                              "viral_potential", "seasonality", "future_relevance", "monetization", "data_limitations")},
+                    "differentiation": ["enfoque en la vida cotidiana"],
+                    "qualitative": {k: {"score": 70, "reason": "r"} for k in ("originality", "retention", "commercial", "differentiation")},
+                    "alternatives": [{"topic": "Bizancio", "why": "menos competencia"}],
+                    "strategy": {"titles": ["El último día de Roma", "476: el fin", "Roma cae", "Así terminó Roma", "La noche de Roma"],
+                                 "thumbnails": [{"concept": "c", "composition": "c", "text_overlay": "476"}], "description": "d",
+                                 "keywords": ["roma"], "structure": [{"part": "gancho", "minutes": 0.5, "purpose": "p"}],
+                                 "hook_30s": "Un emperador niño entrega la corona.", "recommended_duration_min": 11,
+                                 "retention_strategy": ["bucles abiertos"], "key_moments": ["Odoacro"],
+                                 "shorts": [{"title": "t", "moment": "m", "hook": "h"}],
+                                 "publishing": {"timing": "t", "cadence": "c", "playlists": "p", "community": "c"}}}, u
         if tool == "youtube_metadata":
             return {"title": "La caída de Roma", "description": "Documental.", "tags": ["roma"], "thumbnail_text": "476"}, u
         raise AssertionError(tool)
@@ -130,6 +151,54 @@ class FakeImageGen:
         return out
 
 
+class FakeYouTube:
+    """Offline double of the YouTube Data API client (test-only, deterministic)."""
+    units_used = 0
+
+    def __init__(self, n=24):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        self.items = [{"id": f"vid{i:08d}xyz"[:11], "title": f"Documental Roma {i}", "channel_id": f"UC{i:022d}",
+                       "channel_title": f"Canal {i}", "published_at": (now - timedelta(days=20 + i * 30)).isoformat().replace("+00:00", "Z"),
+                       "language": "es", "views": 800 * (i + 1) ** 2, "likes": 10, "comments": 2, "duration_s": 600 + i,
+                       "url": f"https://www.youtube.com/watch?v=vid{i}"} for i in range(n)]
+        self.subs = {f"UC{i:022d}": (2_000 if i % 3 else 2_500_000) for i in range(n)}
+        self.live = {"views": 1500, "likes": 20, "comments": 3, "published_at": (now - timedelta(days=7)).isoformat().replace("+00:00", "Z"),
+                     "channel_id": "UCmine", "title": "Mi documental"}
+
+    def search(self, q, *, lang, region, max_results=25, order="relevance"):
+        return {"total_results": 12000, "ids": [v["id"] for v in self.items]}
+
+    def videos(self, ids):
+        return [dict(v) for v in self.items if v["id"] in ids]
+
+    def channels(self, ids):
+        return {i: {"title": "c", "subscribers": self.subs.get(i, 0), "videos": 10, "views": 1, "uploads": None} for i in ids}
+
+    def recent_uploads(self, pl, n=20):
+        return []
+
+    def video_stats_live(self, vid):
+        return dict(self.live)
+
+
+class FakeWiki:
+    def find_article(self, q, lang):
+        return "Caída del Imperio romano de Occidente"
+
+    def monthly_views(self, title, lang, months=36):
+        return [{"month": f"{2023 + m // 12}{m % 12 + 1:02d}", "views": 40_000 + (m % 12) * 1000} for m in range(36)]
+
+
+@pytest.fixture()
+def market_fakes():
+    from dertevideos.providers import market as msrc
+    yt = FakeYouTube()
+    msrc.SOURCE_FACTORY = lambda db, creds: {"youtube": yt, "wikimedia": FakeWiki()}
+    yield yt
+    msrc.SOURCE_FACTORY = None
+
+
 @pytest.fixture()
 def fakes(media, tmp_path):
     img = tmp_path / "forum.jpg"
@@ -140,8 +209,12 @@ def fakes(media, tmp_path):
         llm=llm, tts={"elevenlabs": FakeTTS()}, aligner=None,
         sources=[LocalSource("wikimedia", ("image",), files), LocalSource("pexels", ("video", "image"), files)],
         generators={"image": FakeImageGen()})
+    from dertevideos.providers import market as msrc
+    yt = FakeYouTube()
+    msrc.SOURCE_FACTORY = lambda db, creds: {"youtube": yt, "wikimedia": FakeWiki()}
     yield llm
     runtime.PROVIDER_FACTORY = None
+    msrc.SOURCE_FACTORY = None
 
 
 def _drain(ctx, limit=300, approve=True):
@@ -156,10 +229,14 @@ def _drain(ctx, limit=300, approve=True):
             continue
         if not approve:
             break
-        waiting = [r for r in ctx.db.all("SELECT id, state_json FROM productions WHERE status='running'")
-                   if (loads(r["state_json"]).get("art") or {}).get("status") == "awaiting"]
-        if not waiting:
+        from dertevideos.agents import market
+        rows = ctx.db.all("SELECT id, state_json FROM productions WHERE status='running'")
+        waiting = [r for r in rows if (loads(r["state_json"]).get("art") or {}).get("status") == "awaiting"]
+        mwait = [r for r in rows if (loads(r["state_json"]).get("market") or {}).get("status") == "awaiting"]
+        if not waiting and not mwait:
             break
+        for r in mwait:
+            market.approve(ctx, r["id"], title="El último día de Roma")
         for r in waiting:
             st = loads(r["state_json"])["art"]
             art.approve(ctx, r["id"], st["proposals"][0]["id"], "un poco más oscuro")
@@ -279,6 +356,10 @@ def test_art_direction_gate_revision_and_bible(ctx, fakes):
     uid, pid = _user_project(ctx)
     prod = orchestrator.create_production(ctx, uid, pid, "Crea un documental de 30 segundos sobre la caída de Roma",
                                           budget_usd=5, overrides={"resolution": "proxy"})
+    _drain(ctx, approve=False)
+    from dertevideos.agents import market
+    assert orchestrator.overview(ctx, prod)["market"]["status"] == "awaiting"      # commercial gate comes first
+    market.approve(ctx, prod)
     _drain(ctx, approve=False)
     ov = orchestrator.overview(ctx, prod)
     assert ov["art"]["status"] == "awaiting" and len(ov["art"]["proposals"]) == 3

@@ -18,6 +18,7 @@ from pathlib import Path
 from .. import library
 from ..db import dumps, now_iso
 from ..providers.llm import compact
+from . import workers
 from .runtime import Runtime
 from .schemas import N, S, SA, obj
 
@@ -99,7 +100,8 @@ def art_direction(rt: Runtime, task: dict, hb) -> dict:
                  prompt=compact({"orden": rt.prod["command"], "produccion": {k: d.get(k) for k in ("title", "logline", "audience", "duration_s")},
                                  "ajustes": rt.settings, "presupuesto_usd": rt.budget,
                                  "comentarios_usuario": inp.get("feedback"), "combinar_propuestas": inp.get("combine"),
-                                 "propuestas_anteriores": prev, "tiene_imagen_referencia": bool(images)}), max_tokens=9000)
+                                 "propuestas_anteriores": prev, "tiene_imagen_referencia": bool(images),
+                                 "estrategia_mercado": workers.market_brief(rt, "art")}), max_tokens=9000)
     proposals = out["proposals"][:3]
     for i, p in enumerate(proposals):
         p["id"] = f"r{rnd}p{i + 1}"

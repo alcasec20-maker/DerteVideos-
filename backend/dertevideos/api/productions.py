@@ -90,7 +90,7 @@ async def list_productions(request: Request):
     u = current_user(request)
     rows = ctx_of(request).db.all(
         "SELECT p.id, p.command, p.status, p.budget_usd, p.created_at, p.finished_at, p.output_asset_id, p.project_id, "
-        "json_extract(p.spec_json,'$.director.title') AS title, json_extract(p.state_json,'$.art.status') AS art_status, json_extract(p.spec_json,'$.settings.resolution') AS resolution, "
+        "json_extract(p.spec_json,'$.director.title') AS title, json_extract(p.state_json,'$.art.status') AS art_status, json_extract(p.state_json,'$.market.status') AS market_status, json_extract(p.state_json,'$.market.score') AS market_score, json_extract(p.spec_json,'$.settings.resolution') AS resolution, "
         "(SELECT json_extract(t.output_json,'$.files.jpg') FROM production_tasks t WHERE t.production_id=p.id AND t.key='delivery' "
         " AND t.status='done') AS thumb_asset_id, (SELECT a.duration_s FROM assets a WHERE a.id=p.output_asset_id) AS duration_s, "
         "(SELECT COUNT(*) FROM production_tasks t WHERE t.production_id=p.id AND t.key LIKE 'scene:%:render') AS scenes_total, "
@@ -287,7 +287,7 @@ async def provider_check(request: Request):
     ctx = ctx_of(request)
     u = current_user(request)
     creds = Credentials(ctx.db, ctx.secrets, u["id"])
-    keys = {k: creds.get(k) for k in ("anthropic", "openai", "pixabay", "elevenlabs", "runway")}
+    keys = {k: creds.get(k) for k in ("anthropic", "openai", "pixabay", "elevenlabs", "runway", "youtube")}
     res = await asyncio.to_thread(run_all, keys)
     ctx.db.audit(u["id"], "providers.check", None, ok=[k for k, v in res.items() if v.get("ok")])
     return JSONResponse(res)

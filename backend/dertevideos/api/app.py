@@ -820,8 +820,9 @@ def create_app(ctx: svc.Context | None = None) -> Starlette:
         Route("/api/notifications/read", notifications_read, methods=["POST"]),
         Mount("/static", StaticFiles(directory=WEB_DIR), name="static"),
     ]
+    from .intelligence import ROUTES as INTEL_ROUTES
     from .productions import ROUTES as PRODUCTION_ROUTES
-    routes[2:2] = PRODUCTION_ROUTES
+    routes[2:2] = INTEL_ROUTES + PRODUCTION_ROUTES
     app = Starlette(routes=routes, middleware=[Middleware(SecurityMiddleware)],
                     exception_handlers={HTTPException: http_error})
     app.state.ctx = ctx or svc.build_context()

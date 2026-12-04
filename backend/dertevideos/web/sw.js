@@ -1,8 +1,8 @@
 /* DerteVideos service worker.
    Caches ONLY the public app shell (HTML/CSS/JS/icons). Never caches /api/*,
    media, downloads or anything authenticated. Network-first for navigation. */
-const VERSION = "dv-shell-v5";
-const SHELL = ["/", "/static/styles.css?v=5", "/static/app.js?v=5", "/static/production.js?v=5",
+const VERSION = "dv-shell-v6";
+const SHELL = ["/", "/static/styles.css?v=6", "/static/app.js?v=6", "/static/production.js?v=6", "/static/intel.js?v=6",
   "/static/icons/icon-192.png", "/static/icons/apple-touch-icon.png", "/manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {

@@ -30,6 +30,27 @@ class AgentError(Exception):
     pass
 
 
+
+def market_brief(rt, role: str) -> dict | None:
+    """The approved Derte Intelligence strategy, trimmed to what each agent needs."""
+    m = (rt.spec.get("market") or {}).get("strategy")
+    if not m:
+        return None
+    keys = {"director": ("titles", "recommended_duration_min", "structure", "hook_30s", "audience", "differentiation"),
+            "script": ("hook_30s", "structure", "key_moments", "retention_strategy", "differentiation"),
+            "retention": ("hook_30s", "retention_strategy", "key_moments"),
+            "art": ("thumbnails", "differentiation", "audience"),
+            "metadata": ("titles", "description", "keywords", "thumbnails", "shorts")}[role]
+    out = {k: m.get(k) for k in keys if m.get(k)}
+    chosen = (rt.spec.get("market") or {}).get("chosen_title")
+    if chosen:
+        out["titulo_aprobado"] = chosen
+    notes = (rt.spec.get("market") or {}).get("notes")
+    if notes:
+        out["indicaciones_usuario"] = notes
+    out["regla"] = "Sin títulos engañosos ni promesas que el vídeo no cumpla; contenido original y no repetitivo."
+    return out
+
 def _words(text: str) -> int:
     return len(text.split())
 
@@ -57,10 +78,11 @@ def director(rt: Runtime, task: dict, hb) -> dict:
     hb(0.2, "definiendo la producción")
     data = rt.llm("director", system=prompts.DIRECTOR, tool="production_spec", schema=schemas.DIRECTOR, task_id=task["id"],
                   prompt={"orden": cmd, "parametros_detectados": req.to_dict(), "proveedores_disponibles": avail,
-                          "valores_por_defecto": {"formato": "documental YouTube 12–15 min", "resolucion": "3840x2160",
+                          "valores_por_defecto": {"formato": "documental YouTube 10–12 min", "resolucion": "3840x2160",
                                                   "aspecto": "16:9", "idioma": "es-ES"},
-                          "preferencias_usuario": {k: o[k] for k in ("style", "language", "duration_s") if o.get(k)}}, max_tokens=9000)
-    duration = req.duration_s if explicit_duration else min(900.0, max(720.0, float(data.get("duration_s") or 810)))
+                          "preferencias_usuario": {k: o[k] for k in ("style", "language", "duration_s") if o.get(k)},
+                          "estrategia_mercado": market_brief(rt, "director")}, max_tokens=9000)
+    duration = req.duration_s if explicit_duration else min(720.0, max(600.0, float(data.get("duration_s") or 660)))
     duration = max(30.0, min(3600.0, duration))
     settings = {
         "duration_s": duration,
@@ -72,6 +94,9 @@ def director(rt: Runtime, task: dict, hb) -> dict:
         "quality_crf": int(o.get("quality_crf", 17)),
     }
     data["duration_s"] = duration
+    chosen = (rt.spec.get("market") or {}).get("chosen_title")
+    if chosen:
+        data["title"] = chosen
     spec = {**rt.spec, "director": data, "settings": settings}
     rt.ctx.db.execute("UPDATE productions SET spec_json=?, updated_at=? WHERE id=?", (dumps(spec), now_iso(), rt.pid))
     rt.spec = spec
@@ -130,7 +155,7 @@ def scriptwriter(rt: Runtime, task: dict, hb) -> dict:
     target = int(dur / 60 * WPM_ES)
     system = prompts.SCRIPTWRITER.format(wpm=WPM_ES, words=target)
     payload = {"produccion": d, "dossier": {k: dossier.get(k) for k in ("summary", "facts", "timeline", "characters", "places")},
-               "duracion_s": dur, "palabras_objetivo": target}
+               "duracion_s": dur, "palabras_objetivo": target, "estrategia_mercado": market_brief(rt, "script")}
     hb(0.2, f"escribiendo guion (~{target} palabras)")
     script = rt.llm("scriptwriter", system=system, tool="documentary_script", schema=schemas.SCRIPT, heavy=True,
                     task_id=task["id"], prompt=payload, max_tokens=min(32000, 4000 + target * 4))
@@ -154,7 +179,8 @@ def retention(rt: Runtime, task: dict, hb) -> dict:
     script = rt.task_output("script")
     hb(0.2, "revisando gancho, ritmo y recompensas")
     review = rt.llm("retention", system=prompts.RETENTION, tool="retention_review", schema=schemas.RETENTION,
-                    task_id=task["id"], prompt={"guion": script, "duracion_s": rt.settings["duration_s"]}, max_tokens=10000)
+                    task_id=task["id"], prompt={"guion": script, "duracion_s": rt.settings["duration_s"],
+                                                "estrategia_mercado": market_brief(rt, "retention")}, max_tokens=10000)
     by_scene = {e["scene"]: e for e in review.get("edits", []) if e.get("new_narration")}
     total_words = script.get("word_count") or 1
     remove = set(review.get("remove_scenes", []))
@@ -1066,7 +1092,8 @@ def delivery(rt: Runtime, task: dict, hb) -> dict:
     hb(0.4, "metadatos")
     meta = rt.llm("director", system=prompts.METADATA, tool="youtube_metadata", schema=schemas.METADATA, task_id=task["id"],
                   prompt={"produccion": rt.spec["director"], "capitulos": chapters,
-                          "resumen": rt.task_output("research").get("summary", "")}, max_tokens=6000)
+                          "resumen": rt.task_output("research").get("summary", ""),
+                          "estrategia_mercado": market_brief(rt, "metadata")}, max_tokens=6000)
     fmt = lambda t: f"{int(t // 60)}:{int(t % 60):02d}"  # noqa: E731
     desc = meta["description"].rstrip() + "\n\nCapítulos\n" + "\n".join(f"{fmt(c['t'])} {c['title']}" for c in chapters)
     attributions = [c for c in credits if c["attribution"]]
