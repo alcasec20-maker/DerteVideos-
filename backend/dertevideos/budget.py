@@ -24,6 +24,7 @@ def get_settings(ctx, user_id: str) -> dict:
             "per_production_eur": r["per_production_eur"] if r else 35.0,
             "provider_caps_eur": caps,
             "allow_video_generation": bool(r["allow_video_generation"]) if r else True,
+            "preproduction_eur": (r["preproduction_eur"] if r and "preproduction_eur" in r.keys() else 2.0) if r else 2.0,
             "eur_usd": costs.prices()["eur_usd"]}
 
 
@@ -41,11 +42,15 @@ def save_settings(ctx, user_id: str, d: dict) -> dict:
                 raise ValueError(f"Límite de {k} fuera de rango (0–{per} €)")
             caps[k] = v
     allow = bool(d.get("allow_video_generation", cur["allow_video_generation"]))
+    pre = float(d["preproduction_eur"]) if "preproduction_eur" in d else min(cur["preproduction_eur"], per)
+    if not 0 <= pre <= per:
+        raise ValueError(f"Presupuesto de preproducción fuera de rango (0–{per} €)")
     ctx.db.execute("INSERT INTO budget_settings (user_id, monthly_eur, per_production_eur, provider_caps_json, allow_video_generation, updated_at) "
                    "VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET monthly_eur=excluded.monthly_eur, "
                    "per_production_eur=excluded.per_production_eur, provider_caps_json=excluded.provider_caps_json, "
                    "allow_video_generation=excluded.allow_video_generation, updated_at=excluded.updated_at",
                    (user_id, monthly, per, dumps(caps), int(allow), now_iso()))
+    ctx.db.execute("UPDATE budget_settings SET preproduction_eur=? WHERE user_id=?", (pre, user_id))
     return get_settings(ctx, user_id)
 
 

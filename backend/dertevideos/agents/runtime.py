@@ -23,6 +23,7 @@ AGENT_BUDGET_SHARE = {
 }
 
 AGENT_LABELS = {
+    "art_director": "Dirección artística",
     "director": "01 Director General", "researcher": "02 Investigador", "scriptwriter": "03 Guionista",
     "cinematographer": "04 Director cinematográfico", "assets": "05 Recursos audiovisuales", "generator": "06 Generador IA",
     "animator": "07 Animación y 3D", "narrator": "08 Narrador", "sound": "09 Música y sonido", "editor": "10 Editor",
@@ -128,6 +129,10 @@ class Runtime:
         return float(self.ctx.db.one(sql, tuple(params))["s"])
 
     def agent_cap(self, agent: str) -> float:
+        if agent == "art_director":     # independent, configurable pre-production budget
+            from .. import budget as bmod
+            st = bmod.get_settings(self.ctx, self.owner)
+            return min(self.budget, st.get("preproduction_eur", 2.0) * st["eur_usd"])
         share = self.spec.get("budget_shares", {}).get(agent, AGENT_BUDGET_SHARE.get(agent, 0.05))
         return self.budget * share
 
@@ -206,8 +211,14 @@ class Runtime:
         return out
 
     # ---------------- LLM
+    def event(self, type_: str, message: str = "", *, scene: int | None = None, agent: str | None = None, **data) -> None:
+        """Real production event, streamed to the Live Studio (SSE)."""
+        from ..providers.check import redact
+        self.ctx.db.insert("production_events", {"production_id": self.pid, "type": type_, "scene": scene, "agent": agent,
+                                                 "message": redact(message)[:500], "data_json": dumps(data), "created_at": now_iso()})
+
     def llm(self, agent: str, *, system: str, prompt: str | dict, schema: dict, tool: str, heavy: bool = False,
-            max_tokens: int = 8000, task_id: str | None = None) -> dict:
+            max_tokens: int = 8000, task_id: str | None = None, images: list | None = None) -> dict:
         llm = self.providers.llm
         if llm is None:
             raise BlockerError("credentials", "Falta la clave de Claude (ANTHROPIC_API_KEY) para los agentes creativos.",
@@ -217,7 +228,8 @@ class Runtime:
         est = costs.llm_cost(model_hint, len(text) // 3 + len(system) // 3, int(max_tokens * 0.6))
         rid = self.require_budget(agent, est, f"La llamada de {AGENT_LABELS.get(agent, agent)}", provider=llm.name)
         try:
-            data, usage = llm.structured(system=system, prompt=text, schema=schema, tool=tool, heavy=heavy, max_tokens=max_tokens)
+            kw = {"images": images} if images else {}
+            data, usage = llm.structured(system=system, prompt=text, schema=schema, tool=tool, heavy=heavy, max_tokens=max_tokens, **kw)
         except BaseException:
             from .. import budget
             budget.release(self.ctx, rid)

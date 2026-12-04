@@ -1,4 +1,5 @@
-/* DerteVideos studio UI — dependency-free SPA (Phase 1).
+/* DerteVideos — AI Cinema Studio SPA (dependency-free). Core helpers, auth, routing, shell and the
+   advanced manual editor. Autonomous-production screens live in production.js.
    All dynamic text goes through esc() before reaching innerHTML. */
 "use strict";
 
@@ -6,11 +7,11 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtS = (s) => (s == null ? "—" : s >= 60 ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}` : `${(+s).toFixed(1)} s`);
 const fmtB = (b) => (b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " KB");
-const usd = (v) => `$${(+v || 0).toFixed(v < 1 ? 4 : 2)}`;
-const ago = (iso) => { const d = (Date.now() - new Date(iso)) / 1000; return d < 60 ? "ahora" : d < 3600 ? `hace ${Math.round(d / 60)} min` : d < 86400 ? `hace ${Math.round(d / 3600)} h` : new Date(iso).toLocaleDateString("es-ES"); };
+const usd = (v) => ((+v > 0 && +v < 0.01) ? "< $0.01" : `$${(+v || 0).toFixed(2)}`);
+const ago = (iso) => { if (!iso) return ""; const d = (Date.now() - new Date(iso)) / 1000; return d < 60 ? "ahora" : d < 3600 ? `hace ${Math.round(d / 60)} min` : d < 86400 ? `hace ${Math.round(d / 3600)} h` : new Date(iso).toLocaleDateString("es-ES"); };
 
 const S = { user: null, caps: null, projects: [], p: null, assets: [], tl: null, jobs: [], renders: [], blueprints: [], costs: null,
-  lic: [], notes: [], sel: null, tab: "command", showNotes: false, uploads: {}, lastBlueprint: null };
+  lic: [], notes: [], sel: null, tab: "command", uploads: {}, lastBlueprint: null, view: "home" };
 
 async function api(path, opts = {}) {
   const o = { method: opts.method || "GET", headers: { "X-DV-CSRF": "1" }, credentials: "same-origin" };
@@ -22,11 +23,13 @@ async function api(path, opts = {}) {
   return data;
 }
 
-function toast(msg, kind = "") {
+function toast(msg, kind = "", action) {
   const t = document.createElement("div");
-  t.className = "t " + kind; t.textContent = msg;
+  t.className = "t " + kind; t.setAttribute("role", kind === "err" ? "alert" : "status");
+  t.textContent = msg;
+  if (action) { const b = document.createElement("button"); b.className = "btn sm"; b.textContent = action.label; b.onclick = () => { action.run(); t.remove(); }; t.appendChild(b); }
   $("#toast").appendChild(t);
-  setTimeout(() => t.remove(), 5200);
+  setTimeout(() => t.remove(), action ? 15000 : 5200);
 }
 
 /* ------------------------------------------------------------------ routing */
@@ -35,7 +38,7 @@ function route() {
   const parts = h.split("/");
   return { name: parts[0] || "home", id: parts[1], tab: parts[2] };
 }
-window.addEventListener("hashchange", () => load());
+window.addEventListener("hashchange", () => { closeSheet(true); load().then(() => window.scrollTo(0, 0)).catch((e) => toast(e.message, "err")); });
 
 async function load() {
   if (!S.user) {
@@ -44,19 +47,21 @@ async function load() {
   if (!S.user) return renderAuth();
   if (!S.caps) S.caps = await api("/api/system/capabilities").catch(() => null);
   const r = route();
-  S.view = r.name;
-  if (["home", "production", "library", "providers"].includes(r.name)) {
-    S.p = null;
-    await loadProdView(r);
-  } else if (r.name === "project" && r.id) {
+  if (r.name === "project" && r.id) {
+    S.view = "project";
+    liveDisconnect();
     S.tab = r.tab || "command";
     if (!S.p || S.p.id !== r.id) { S.sel = null; S.lastBlueprint = null; }
     await loadProject(r.id);
+  } else if (r.name === "editor") {
+    S.view = "editor"; S.p = null; liveDisconnect();
+    S.projects = await api("/api/projects");
   } else {
     S.p = null;
-    S.projects = await api("/api/projects");
+    if (!["home", "create", "projects", "production", "watch", "library", "settings", "providers"].includes(r.name)) r.name = "home";
+    await loadProdView(r);
   }
-  S.notes = await api("/api/notifications").catch(() => []);
+  S.notes = await api("/api/notifications").catch(() => S.notes || []);
   render();
 }
 
@@ -69,130 +74,100 @@ async function loadProject(id) {
     if (S.tab === "costs") S.costs = await api(`/api/projects/${id}/costs`);
     if (S.tab === "assets") S.lic = await api(`/api/projects/${id}/licenses`);
   } catch (e) {
-    if (e.status === 404) { toast("Proyecto no encontrado", "err"); location.hash = "#/"; }
+    if (e.status === 404) { toast("Proyecto no encontrado", "err"); location.hash = "#/editor"; }
     else throw e;
   }
 }
 
 /* ------------------------------------------------------------------ auth */
 function renderAuth(mode = "login") {
-  $("#app").className = "";
+  liveDisconnect();
   $("#app").innerHTML = `
   <div class="auth">
-    <div class="auth-hero">
-      <div class="brand"><div class="brand-mark"></div>DerteVideos</div>
-      <h1>Una instrucción entra.<br>Un vídeo producido sale.</h1>
-      <p>Estudio de producción con IA: interpreta tu idea, monta el material, subtitula, mezcla el audio, renderiza en la nube y controla la calidad.</p>
-    </div>
-    <div class="auth-form"><div class="card">
-      <div class="tabs"><button data-mode="login" class="${mode === "login" ? "active" : ""}">Entrar</button><button data-mode="register" class="${mode === "register" ? "active" : ""}">Crear cuenta</button></div>
+    <div class="auth-card">
+      <div class="logo" aria-hidden="true"></div>
+      <h1>DerteVideos</h1>
+      <p class="lead">AI Cinema Studio · Una instrucción. Una producción completa.</p>
+      <div class="seg" role="tablist" style="margin:18px 0 16px">
+        <button type="button" role="tab" data-mode="login" class="${mode === "login" ? "on" : ""}" aria-selected="${mode === "login"}">Entrar</button>
+        <button type="button" role="tab" data-mode="register" class="${mode === "register" ? "on" : ""}" aria-selected="${mode === "register"}">Crear cuenta</button></div>
       <form id="authf">
-        ${mode === "register" ? `<div class="field"><label>Nombre</label><input type="text" name="display_name" autocomplete="name"></div>` : ""}
-        <div class="field"><label>Email</label><input type="email" name="email" required autocomplete="email"></div>
-        <div class="field"><label>Contraseña ${mode === "register" ? "(mín. 10 caracteres)" : ""}</label><input type="password" name="password" required minlength="${mode === "register" ? 10 : 1}" autocomplete="${mode === "register" ? "new-password" : "current-password"}"></div>
-        <button class="btn primary" style="width:100%">${mode === "register" ? "Crear cuenta" : "Entrar"}</button>
+        ${mode === "register" ? `<div class="field"><label for="an">Nombre</label><input id="an" type="text" name="display_name" autocomplete="name"></div>` : ""}
+        <div class="field"><label for="ae">Email</label><input id="ae" type="email" name="email" required autocomplete="email" inputmode="email" autocapitalize="off"></div>
+        <div class="field"><label for="ap">Contraseña ${mode === "register" ? "(mín. 10 caracteres)" : ""}</label><input id="ap" type="password" name="password" required minlength="${mode === "register" ? 10 : 1}" autocomplete="${mode === "register" ? "new-password" : "current-password"}"></div>
+        <button class="btn primary xl block" id="authgo">${mode === "register" ? "Crear cuenta" : "Entrar"}</button>
       </form>
-    </div></div>
+    </div>
   </div>`;
-  document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => renderAuth(b.dataset.mode)));
+  document.querySelectorAll("[data-mode]").forEach((b) => (b.onclick = () => renderAuth(b.dataset.mode)));
   $("#authf").onsubmit = async (ev) => {
     ev.preventDefault();
+    const btn = $("#authgo"); if (btn.disabled) return; btn.disabled = true;
     const f = Object.fromEntries(new FormData(ev.target));
     try {
       await api(`/api/auth/${mode}`, { method: "POST", body: f });
       S.user = await api("/api/auth/me");
       location.hash = "#/"; load();
-    } catch (e) { toast(e.message, "err"); }
+    } catch (e) { toast(e.message, "err"); btn.disabled = false; }
   };
 }
 
 /* ------------------------------------------------------------------ shell */
 const TABS = [["command", "Comando IA"], ["assets", "Material"], ["editor", "Editor"], ["renders", "Render y calidad"], ["costs", "Costes"]];
-const SOON = [["Publicación YouTube", "F5"], ["Calendario", "F5"], ["Analítica", "F6"], ["Estilos de canal", "F6"]];
 
 function render() {
-  $("#app").className = "";
-  const unread = S.notes.filter((n) => !n.read_at).length;
-  const p = S.p;
-  $("#app").innerHTML = `
-  <div class="shell">
-    <aside class="side">
-      <div class="brand"><div class="brand-mark"></div>DerteVideos</div>
-      <nav class="nav">
-        <a href="#/" class="${["home", "production"].includes(S.view) ? "active" : ""}">Producción</a>
-        <a href="#/library" class="${S.view === "library" ? "active" : ""}">Biblioteca</a>
-        <a href="#/providers" class="${S.view === "providers" ? "active" : ""}">Proveedores</a>
-        <a href="#/projects" class="${["projects", "project"].includes(S.view) ? "active" : ""}">Editor avanzado</a>
-        ${p ? `<div class="nav-label">${esc(p.name)}</div>` + TABS.map(([k, l]) => `<a href="#/project/${p.id}/${k}" class="${S.tab === k ? "active" : ""}">${l}</a>`).join("") : ""}
-        <div class="nav-label">Próximas fases</div>
-        ${SOON.map(([l, ph]) => `<div class="soon">${l}<span>${ph}</span></div>`).join("")}
-      </nav>
-      <div class="side-foot">${esc(S.user.email)}<br><a href="#" id="logout">Cerrar sesión</a></div>
-    </aside>
-    <main class="main">
-      <div class="top">
-        <h1>${p ? `<span class="crumb">Editor /</span> ${esc(p.name)}` : prodTitle()}</h1>
-        ${p ? `<span class="badge">${p.mode === "autonomous" ? "Autónomo" : "Supervisado"}</span><span class="badge">${esc(p.quality_mode)}</span><span class="badge">${usd(p.spent_usd)} / ${usd(p.budget_usd)}</span>` : ""}
-        <div class="spacer"></div>
-        <button class="btn ghost bell" id="bell">Avisos${unread ? `<span class="n">${unread}</span>` : ""}</button>
-      </div>
-      ${S.showNotes ? notesPanel() : ""}
-      <div class="content">${p ? projectView() : isProdView() ? prodView() : dashboard()}</div>
-    </main>
-  </div>`;
+  let v;
+  if (S.p) {
+    const p = S.p;
+    v = { title: esc(p.name), back: "#/editor", wide: true,
+      actions: `<span class="pill">${usd(p.spent_usd)} / ${usd(p.budget_usd)}</span>`,
+      html: `<div class="chips" style="margin-bottom:16px">${TABS.map(([k, l]) => `<a class="chip ${S.tab === k ? "on" : ""}" href="#/project/${p.id}/${k}">${l}</a>`).join("")}</div>
+        <div class="legacy">${projectView()}</div>` };
+  } else if (S.view === "editor") {
+    v = { title: "Editor avanzado", back: "#/projects", wide: true, html: `<div class="legacy">${dashboard()}</div>` };
+  } else {
+    v = prodView();
+  }
+  $("#app").innerHTML = appShell(v);
   bindCommon();
-  if (p) bindProject(); else if (isProdView()) bindProdView(); else bindDashboard();
+  if (S.p) bindProject(); else if (S.view === "editor") bindDashboard(); else bindProdView();
   schedulePoll();
 }
 
-function notesPanel() {
-  return `<div class="card notif-panel">${S.notes.length ? S.notes.map((n) => `<div style="padding:8px 0;border-bottom:1px solid var(--line)">
-    <div style="font-weight:600">${esc(n.title)}</div><div class="muted" style="font-size:12.5px">${esc(n.body)}</div>
-    <div class="dim" style="font-size:11.5px">${ago(n.created_at)} ${n.link ? `· <a href="${esc(n.link)}">abrir</a>` : ""}</div></div>`).join("") : `<div class="muted">Sin avisos</div>`}</div>`;
-}
-
 function bindCommon() {
-  $("#logout").onclick = async (e) => { e.preventDefault(); await api("/api/auth/logout", { method: "POST" }); S.user = null; location.hash = "#/"; load(); };
-  $("#bell").onclick = async () => { S.showNotes = !S.showNotes; if (S.showNotes) await api("/api/notifications/read", { method: "POST" }).catch(() => {}); render(); };
+  const b = $("#bell"); if (b) b.onclick = notesSheet;
 }
 
-/* ------------------------------------------------------------------ dashboard */
+/* ------------------------------------------------------------------ advanced editor: project list */
 function dashboard() {
   const caps = S.caps || {};
   return `
-  <div class="grid g3" style="margin-bottom:20px">
-    <div class="card stat"><span class="muted">Proyectos</span><b>${S.projects.length}</b></div>
-    <div class="card stat"><span class="muted">Vídeos renderizados</span><b>${S.projects.reduce((a, p) => a + p.render_count, 0)}</b></div>
-    <div class="card stat"><span class="muted">Planificador</span><b style="font-size:16px;margin-top:6px">${caps.planner && caps.planner.claude ? "Claude + reglas" : "Solo reglas"}</b>
-      <span class="dim" style="font-size:12px">${caps.planner && caps.planner.claude ? esc(caps.planner.claude_model) : "Configura ANTHROPIC_API_KEY para guion y storyboard"}</span></div>
-  </div>
-  <div class="grid" style="grid-template-columns: minmax(0,1fr) 340px">
+  <p class="muted" style="margin-top:0">Monta a mano tu propio material con el timeline multipista. La producción autónoma no lo necesita.</p>
+  <div class="grid editor-dash">
     <div>
-      <h2 style="font-size:15px;margin:0 0 12px">Proyectos</h2>
-      ${S.projects.length ? `<div class="projects">${S.projects.map((p) => `
-        <div class="card project" data-open="${p.id}">
-          <div class="name">${esc(p.name)}</div>
-          <div class="row" style="gap:6px;margin-bottom:10px"><span class="badge">${esc(p.status)}</span><span class="badge">${p.mode === "autonomous" ? "autónomo" : "supervisado"}</span></div>
-          <div class="muted" style="font-size:12.5px">${p.asset_count} archivos · ${p.render_count} renders · ${ago(p.updated_at)}</div>
-        </div>`).join("")}</div>` : `<div class="empty">Aún no hay proyectos. Crea el primero →</div>`}
+      <div class="section-head"><h2>Proyectos</h2><span class="dim" style="font-size:12.5px">${caps.planner && caps.planner.claude ? "Planificador: Claude + reglas" : "Planificador: solo reglas"}</span></div>
+      ${S.projects.length ? `<div class="list">${S.projects.map((p) => `
+        <a class="list-row" href="#/project/${p.id}/command"><span class="grow"><span class="t" style="display:block">${esc(p.name)}</span>
+          <span class="s" style="display:block">${p.asset_count} archivos · ${p.render_count} renders · ${ago(p.updated_at)}</span></span>
+          <span class="badge">${p.mode === "autonomous" ? "autónomo" : "supervisado"}</span>${icon("chev", "chev sm")}</a>`).join("")}</div>`
+        : `<div class="empty"><h3>Sin proyectos manuales</h3><p>Crea uno para subir tu material y montarlo.</p></div>`}
     </div>
     <div class="card">
       <h2>Nuevo proyecto</h2>
       <form id="newp">
-        <div class="field"><label>Nombre</label><input type="text" name="name" required placeholder="Lugares abandonados — TikTok"></div>
+        <div class="field"><label for="npn">Nombre</label><input id="npn" type="text" name="name" required placeholder="Lugares abandonados — TikTok"></div>
         <div class="grid g2" style="gap:10px">
-          <div class="field"><label>Presupuesto máx. (USD)</label><input type="number" name="budget_usd" value="5" min="0" step="0.5"></div>
-          <div class="field"><label>Calidad</label><select name="quality_mode"><option value="economy">Económica</option><option value="balanced" selected>Equilibrada</option><option value="professional">Profesional</option><option value="maximum">Máxima</option></select></div>
+          <div class="field"><label for="npb">Presupuesto máx. (USD)</label><input id="npb" type="number" name="budget_usd" value="5" min="0" step="0.5" inputmode="decimal"></div>
+          <div class="field"><label for="npq">Calidad</label><select id="npq" name="quality_mode"><option value="economy">Económica</option><option value="balanced" selected>Equilibrada</option><option value="professional">Profesional</option><option value="maximum">Máxima</option></select></div>
         </div>
-        <div class="field"><label>Modo</label><select name="mode"><option value="supervised">Supervisado (apruebas el plan)</option><option value="autonomous">Autónomo (ejecuta directamente)</option></select></div>
-        <button class="btn primary" style="width:100%">Crear proyecto</button>
+        <div class="field"><label for="npm">Modo</label><select id="npm" name="mode"><option value="supervised">Supervisado (apruebas el plan)</option><option value="autonomous">Autónomo (ejecuta directamente)</option></select></div>
+        <button class="btn primary block">Crear proyecto</button>
       </form>
     </div>
   </div>`;
 }
 
 function bindDashboard() {
-  document.querySelectorAll("[data-open]").forEach((el) => (el.onclick = () => (location.hash = `#/project/${el.dataset.open}/command`)));
   const f = $("#newp");
   if (f) f.onsubmit = async (ev) => {
     ev.preventDefault();
@@ -570,26 +545,52 @@ function bindProject() {
   bind("#savebudget", async () => { try { await api(`/api/projects/${S.p.id}`, { method: "PATCH", body: { budget_usd: +$("#budget").value } }); toast("Presupuesto guardado", "ok"); } catch (e) { toast(e.message, "err"); } await refresh(); });
 }
 
-/* ------------------------------------------------------------------ polling */
+/* ------------------------------------------------------------------ polling (SSE covers the live studio; this is the safety net) */
 let pollTimer = null;
 async function refresh() {
   if (S.p) await loadProject(S.p.id);
-  else if (isProdView()) await loadProdView(route());
+  else if (S.view === "editor") S.projects = await api("/api/projects");
+  else await loadProdView(route());
   render();
 }
 function schedulePoll() {
   clearTimeout(pollTimer);
-  const active = (S.p && S.jobs.some((j) => ["queued", "running"].includes(j.status))) || prodActive();
-  const typing = document.activeElement && ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement.tagName);
-  const playing = [...document.querySelectorAll("video,audio")].some((m) => !m.paused);
+  const editorActive = S.p && S.jobs.some((j) => ["queued", "running"].includes(j.status));
+  const homeActive = S.view === "home" && (S.prods || []).some((p) => ["planning", "running", "assembling"].includes(p.status));
+  const prodLive = S.view === "production" && S.prod && ["planning", "running", "assembling"].includes(S.prod.production.status);
+  const sseOk = prodLive && S.live?.connected;
+  const delay = editorActive ? 1500 : prodLive ? (sseOk ? 20000 : 4000) : homeActive ? 6000 : 15000;
   pollTimer = setTimeout(async () => {
-    if (typing || playing || Object.keys(S.uploads).length) return schedulePoll();
-    const before = S.notes.filter((n) => !n.read_at).length;
+    if (document.hidden) return schedulePoll();
+    const typing = document.activeElement && ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement.tagName);
+    const playing = [...document.querySelectorAll("video,audio")].some((m) => !m.paused);
+    if (Object.keys(S.uploads).length || (S.p && (typing || playing))) return schedulePoll();
+    const before = (S.notes || []).filter((n) => !n.read_at).length;
     S.notes = await api("/api/notifications").catch(() => S.notes);
-    const after = S.notes.filter((n) => !n.read_at);
-    if (after.length > before) toast(after[0].title, "ok");
-    if (active || after.length > before) await refresh(); else schedulePoll();
-  }, active ? 1500 : 10000);
+    const after = (S.notes || []).filter((n) => !n.read_at);
+    if (after.length > before && after[0].link !== location.hash) toast(after[0].title, "ok", after[0].link ? { label: "Abrir", run: () => (location.hash = after[0].link) } : null);
+    try {
+      if (S.p) { if (editorActive) { await loadProject(S.p.id); render(); return; } }
+      else if (prodLive) { await liveRefresh(); }
+      else if (homeActive && !sheetOpen() && !typing) { await loadProdView(route()); softRender(); }
+      else if (after.length > before) { const d = $("#bell"); if (d && !d.querySelector(".dot")) d.insertAdjacentHTML("beforeend", '<span class="dot"></span>'); }
+    } catch { /* transient */ }
+    schedulePoll();
+  }, delay);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && S.user && S.view === "production") liveRefresh(); });
+
+/* ------------------------------------------------------------------ PWA: service worker + update prompt */
+if ("serviceWorker" in navigator && location.protocol === "https:" || location.hostname === "localhost") {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker?.register("/sw.js").then((reg) => {
+      const prompt = (w) => toast("Hay una nueva versión de DerteVideos", "", { label: "Actualizar", run: () => w.postMessage("skip-waiting") });
+      if (reg.waiting && navigator.serviceWorker.controller) prompt(reg.waiting);
+      reg.addEventListener("updatefound", () => { const w = reg.installing; w?.addEventListener("statechange", () => { if (w.state === "installed" && navigator.serviceWorker.controller) prompt(w); }); });
+    }).catch(() => {});
+    let reloaded = false;
+    navigator.serviceWorker?.addEventListener("controllerchange", () => { if (!reloaded) { reloaded = true; location.reload(); } });
+  });
 }
 
-load().catch((e) => { $("#app").textContent = "Error: " + e.message; });
+load().catch((e) => { $("#app").innerHTML = `<div class="auth"><div class="auth-card"><h1>No se pudo cargar</h1><p class="muted">${esc(e.message)}</p><button class="btn primary block" onclick="location.reload()">Reintentar</button></div></div>`; });

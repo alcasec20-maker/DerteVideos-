@@ -19,17 +19,19 @@ import traceback
 from ..db import dumps, loads, new_id, now_iso
 from ..planner import costs
 from ..planner.interpret import parse_request
-from . import workers
+from . import art, workers
 from .runtime import AGENT_LABELS, BlockerError, Runtime, availability, build_providers
 from ..credentials import Credentials
 
 TASK_FUNCS = {
+    "art_direction": art.art_direction, "art_approval": art.art_approval, "visual_bible": art.visual_bible,
     "director": workers.director, "research": workers.researcher, "script": workers.scriptwriter,
     "retention": workers.retention, "storyboard": workers.cinematographer, "qc_review": workers.qc_review,
     "narration": workers.narrator, "visuals": workers.assets, "render": workers.editor, "music": workers.sound,
     "assemble": workers.assemble, "delivery": workers.delivery,
 }
-AGENT_OF = {"director": "director", "research": "researcher", "script": "scriptwriter", "retention": "retention",
+AGENT_OF = {"art_direction": "art_director", "art_approval": "art_director", "visual_bible": "art_director",
+            "director": "director", "research": "researcher", "script": "scriptwriter", "retention": "retention",
             "storyboard": "cinematographer", "qc_review": "qc", "narration": "narrator", "visuals": "assets",
             "render": "editor", "music": "sound", "assemble": "editor", "delivery": "delivery"}
 OPTIONAL = {"music"}
@@ -49,9 +51,9 @@ def add_task(ctx, pid: str, key: str, deps: list[str], scene: int | None = None,
         "attempts": 0, "job_id": None, "error": None, "cost_usd": 0, "started_at": None, "finished_at": None})
 
 
-def estimate(command: str, settings: dict, avail: dict) -> dict:
+def estimate(command: str, settings: dict, avail: dict, duration_s: float | None = None) -> dict:
     req = parse_request(command)
-    dur = req.duration_s if not any("duración" in w for w in req.warnings) else 810
+    dur = duration_s or (req.duration_s if not any("duración" in w for w in req.warnings) else 810)
     words = dur / 60 * workers.WPM_ES
     p = costs.prices()
     llm = (costs.llm_cost("sonnet", 120_000, 50_000) + costs.llm_cost("opus", 30_000 + int(words * 1.6) * 2, int(words * 1.6) * 2))
@@ -96,11 +98,20 @@ def create_production(ctx, owner_id: str, project_id: str, command: str, *, budg
                                   "status": "planning", "mode": mode, "spec_json": dumps(spec), "state_json": dumps({"notes": []}),
                                   "budget_usd": budget, "blocker_json": None, "output_asset_id": None, "quality_json": "{}",
                                   "created_at": now, "updated_at": now, "finished_at": None})
-    chain = ["director", "research", "script", "retention", "storyboard", "qc_review"]
-    for i, k in enumerate(chain):
-        add_task(ctx, pid, k, [chain[i - 1]] if i else [])
+    # Text pre-production (research, script) runs while the user reviews the visual proposals;
+    # nothing visual or paid beyond sketches happens before explicit style approval.
+    add_task(ctx, pid, "director", [])
+    add_task(ctx, pid, "research", ["director"])
+    add_task(ctx, pid, "script", ["research"])
+    add_task(ctx, pid, "retention", ["script"])
+    add_task(ctx, pid, "art_direction", ["director"])
+    add_task(ctx, pid, "art_approval", ["art_direction"])
+    add_task(ctx, pid, "visual_bible", ["art_approval"])
+    add_task(ctx, pid, "storyboard", ["retention", "visual_bible"])
+    add_task(ctx, pid, "qc_review", ["storyboard"])
     blockers, avail = preflight(ctx, owner_id)
-    est = estimate(command, {**{"resolution": "4k", "fps": 24}, **(overrides or {})}, avail)
+    est = estimate(command, {**{"resolution": "4k", "fps": 24}, **(overrides or {})}, avail,
+                   duration_s=(overrides or {}).get("duration_s"))
     ctx.db.execute("UPDATE productions SET state_json=json_set(state_json,'$.estimate',json(?)) WHERE id=?", (dumps(est), pid))
     if blockers:
         _block(ctx, pid, blockers)
@@ -131,6 +142,8 @@ def expand_scenes(rt: Runtime, scenes: list[dict]) -> None:
         add_task(ctx, pid, f"scene:{n}:render", [f"scene:{n}:narration", f"scene:{n}:visuals"], n)
         renders.append(f"scene:{n}:render")
     add_task(ctx, pid, "music", ["qc_review"])
+    for s in scenes:
+        rt.event("scene_planned", f"Escena {s['scene']} planificada: {s.get('seq_title', '')}", scene=s["scene"], agent="cinematographer")
     add_task(ctx, pid, "assemble", renders + ["music"])
     add_task(ctx, pid, "delivery", ["assemble"])
 
@@ -180,14 +193,18 @@ def advance(ctx, pid: str) -> None:
             ctx.db.notify(prod["owner_id"], "production_done", "Documental terminado",
                           "Tu producción está lista para ver y descargar.", link=f"/#/production/{pid}")
         return
+    art_ok = (loads(ctx.db.one("SELECT state_json FROM productions WHERE id=?", (pid,))["state_json"]).get("art") or {}).get("status") == "approved"
     for t in tasks:
         if t["status"] != "pending":
             continue
+        if t["key"] == "art_approval" and not art_ok:
+            continue               # mandatory creative approval gate
         deps = loads(t["deps_json"], [])
         if all(status.get(d) in ("done", "skipped") for d in deps):
             n = ctx.db.execute("UPDATE production_tasks SET status='queued' WHERE id=? AND status='pending'", (t["id"],))
             if n:
-                prio = 8 if t["key"] in ("director", "research", "script", "retention", "storyboard", "qc_review") else 6
+                prio = 9 if t["key"] in ("director", "art_direction") else 8 if t["key"] in (
+                    "research", "script", "retention", "storyboard", "qc_review", "art_approval", "visual_bible") else 6
                 jid = ctx.queue.enqueue("agent_task", {"task_id": t["id"]}, project_id=prod["project_id"], owner_id=prod["owner_id"],
                                         priority=prio, max_attempts=MAX_TASK_ATTEMPTS)
                 ctx.db.execute("UPDATE production_tasks SET job_id=? WHERE id=?", (jid, t["id"]))
@@ -209,6 +226,8 @@ def run_task(ctx, job: dict, hb) -> dict:
     rt = Runtime(ctx, t["production_id"])
     task = {**t, "input": loads(t["input_json"]), "attempts": t["attempts"] + 1}
     fn = TASK_FUNCS[_kind(t["key"])]
+    if _kind(t["key"]) != "art_approval":
+        rt.event("task_started", AGENT_LABELS.get(t["agent"], t["agent"]) + f": {t['key']}", scene=t["scene"], agent=t["agent"], task=t["key"])
     try:
         out = fn(rt, task, hb)
     except BlockerError as e:
@@ -239,6 +258,7 @@ def run_task(ctx, job: dict, hb) -> dict:
     else:
         ctx.db.execute("UPDATE production_tasks SET status='done', output_json=?, finished_at=? WHERE id=?",
                        (dumps(out), now_iso(), t["id"]))
+        rt.event("task_done", AGENT_LABELS.get(t["agent"], t["agent"]) + f": {t['key']}", scene=t["scene"], agent=t["agent"], task=t["key"])
     advance(ctx, t["production_id"])
     return {"task": t["key"]}
 
@@ -307,19 +327,65 @@ def overview(ctx, pid: str) -> dict:
     qc = ctx.db.one("SELECT output_json FROM production_tasks WHERE production_id=? AND key='qc_review'", (pid,))
     scenes = loads(qc["output_json"]).get("scenes", []) if qc else []
     st_by_key = {t["key"]: t for t in tasks}
+    outs = {r["key"]: loads(r["output_json"]) for r in ctx.db.all(
+        "SELECT key, output_json FROM production_tasks WHERE production_id=? AND (key LIKE 'scene:%' OR key IN ('music','assemble'))", (pid,))}
     scene_view = []
     for s in scenes:
         n = s["scene"]
-        scene_view.append({"scene": n, "seq_title": s["seq_title"], "narration": s["narration"],
-                           "shots": [{"visual_type": x["visual_type"], "description": x.get("description", "")} for x in s["shots"]],
-                           "status": {k: st_by_key.get(f"scene:{n}:{k}", {}).get("status") for k in ("narration", "visuals", "render")},
-                           "cost_usd": round(sum(r["s"] for r in costs_rows if r["scene"] == n), 4)})
+        tk = {k: st_by_key.get(f"scene:{n}:{k}", {}) for k in ("narration", "visuals", "render")}
+        vis, nar, ren = outs.get(f"scene:{n}:visuals", {}), outs.get(f"scene:{n}:narration", {}), outs.get(f"scene:{n}:render", {})
+        words = len(s["narration"].split())
+        if ren.get("duration"):
+            dur, dsrc = ren["duration"], "render"
+        elif nar.get("duration"):
+            dur, dsrc = round(nar["duration"] + 1.4, 2), "narration"
+        else:
+            dur, dsrc = round(words / (145 / 60) + 1.4, 1), "estimate"
+        stv = {k: v.get("status") for k, v in tk.items()}
+        if stv["render"] == "done":
+            stage = "done"
+        elif "failed" in stv.values():
+            stage = "error"
+        elif stv["render"] == "running":
+            stage = "rendering"
+        elif stv["visuals"] == "running":
+            stage = "generating"
+        elif stv["visuals"] == "done":
+            stage = "assets_ready"
+        else:
+            stage = "planned"
+        w = {"narration": 1, "visuals": 2, "render": 2}
+        prog = sum(w[k] * (1.0 if v.get("status") == "done" else (v.get("progress") or 0) if v.get("status") == "running" else 0)
+                   for k, v in tk.items()) / 5
+        running = [v for v in tk.values() if v.get("status") == "running"]
+        shots = [{"visual_type": x["visual_type"], "description": x.get("description", "")} for x in s["shots"]]
+        resolved = vis.get("shots") or []
+        scene_view.append({
+            "scene": n, "seq_title": s["seq_title"], "narration": s["narration"], "shots": shots,
+            "status": stv, "stage": stage, "progress": round(prog, 3), "duration": dur, "duration_source": dsrc,
+            "transition_out": s.get("transition_out"), "grade": s.get("grade"), "music": s.get("music"), "sfx": s.get("sfx", []),
+            "agent": (AGENT_LABELS.get(running[0]["agent"], running[0]["agent"]) if running else None),
+            "stage_text": running[0]["stage"] if running else "",
+            "thumbs": [x.get("thumb") for x in resolved if x.get("thumb")],
+            "resolved": [{"type": x.get("type"), "visual_type": x.get("visual_type"), "provider": x.get("provider"),
+                          "note": x.get("note")} for x in resolved],
+            "narration_ready": bool(nar.get("key")), "timing": nar.get("timing_source"),
+            "preview": ren.get("previews"), "versions": len((state.get("scene_versions") or {}).get(str(n), [])),
+            "cost_usd": round(sum(r["s"] for r in costs_rows if r["scene"] == n), 4)})
+    events = ctx.db.all("SELECT id, type, scene, agent, message, created_at FROM production_events WHERE production_id=? "
+                        "ORDER BY id DESC LIMIT 40", (pid,))
+    art_state = state.get("art") or {}
     return {
         "production": {k: prod[k] for k in ("id", "project_id", "command", "status", "mode", "budget_usd", "output_asset_id",
                                             "created_at", "updated_at", "finished_at")},
         "spec": loads(prod["spec_json"]), "blockers": loads(prod["blocker_json"], []) if prod["blocker_json"] else [],
         "estimate": state.get("estimate"), "notes": state.get("notes", []), "quality": loads(prod["quality_json"]),
-        "progress": round(prog, 4), "eta_s": eta, "tasks": tasks, "agents": list(agents.values()), "scenes": scene_view,
+        "progress": round(prog, 4), "tasks": tasks, "agents": list(agents.values()), "scenes": scene_view,
+        "art": {k: art_state.get(k) for k in ("round", "status", "analysis", "proposals", "approved", "feedback", "reference")},
+        "art_history": len(art_state.get("history") or []), "visual_bible": loads(prod["spec_json"]).get("visual_bible"),
+        "events": events, "last_event_id": events[0]["id"] if events else 0,
+        "music": {"status": st_by_key.get("music", {}).get("status"), "tracks": [{"mood": t.get("mood"), "scenes": t.get("scenes"),
+                  "procedural": t.get("procedural"), "silence": t.get("silence")} for t in outs.get("music", {}).get("tracks", [])]},
         "costs": {"spent_usd": round(sum(r["s"] for r in costs_rows), 4),
                   "tokens_in": sum(r["ti"] or 0 for r in costs_rows), "tokens_out": sum(r["tout"] or 0 for r in costs_rows),
                   "by_agent": _group(costs_rows, "agent"), "by_provider": _group(costs_rows, "provider"),

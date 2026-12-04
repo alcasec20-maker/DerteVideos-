@@ -41,7 +41,7 @@ class FakeLLM(LLM):
     def __init__(self):
         self.calls = []
 
-    def structured(self, *, system, prompt, schema, tool, heavy=False, max_tokens=8000):
+    def structured(self, *, system, prompt, schema, tool, heavy=False, max_tokens=8000, images=None):
         self.calls.append(tool)
         u = LLMUsage("claude-opus-5-5" if heavy else "claude-sonnet-5-5", 1200, 600)
         if tool == "production_spec":
@@ -67,6 +67,26 @@ class FakeLLM(LLM):
                                for i, (_, g, shots) in enumerate(SCENES)]}, u
         if tool == "qc_review":
             return {"issues": []}, u
+        if tool == "art_direction":
+            props = [{"id": "x", "name": n, "style": st, "logline": "l", "why": "w", "palette": ["#2B1D14", "#C8A165", "#7A2E1F", "#E8DCC4", "#1C2A33"],
+                      "lighting": "luz de atardecer", "characters": "c", "settings": "s", "textures": "t", "camera": "c", "animation": "a",
+                      "color_treatment": "c", "composition": "c", "sketches": [{"label": "Foro", "prompt": f"roman forum {n}"},
+                                                                                {"label": "Senado", "prompt": f"senate {n}"}]}
+                     for n, st in (("Mármol y polvo", "realismo_cinematografico"), ("Fresco vivo", "ilustracion_historica"),
+                                   ("Mapa del ocaso", "motion_graphics"))]
+            return {"analysis": {"tematica": "Roma", "contexto": "476", "publico": "general", "duracion": "30 s", "estetica": "épica",
+                                 "emociones": ["melancolía"], "animacion_recomendada": "parallax", "presupuesto": "bajo",
+                                 "plataforma": "YouTube"}, "proposals": props}, u
+        if tool == "visual_bible":
+            return {"style_name": "Mármol y polvo", "style": "realismo_cinematografico", "summary": "s",
+                    "palette": [{"hex": "#C8A165", "name": "oro", "use": "luces"}], "characters": [{"name": "Rómulo", "look": "joven", "costume": "toga"}],
+                    "costume": "c", "architecture": "a", "lighting": "l", "textures": "t", "camera_moves": ["dolly"], "color_treatment": "cálido",
+                    "default_grade": "warm_epic", "proportions": "p", "animation_type": "parallax", "constraints": ["sin anacronismos"],
+                    "master_prompts": {"image": "cinematic roman", "video": "slow dolly", "negative": "text"},
+                    "music_style": "orquestal", "narrator_voice": "grave", "pace": "pausado"}, u
+        if tool == "scene_modification":
+            return {"understood": "más oscura", "change_narration": False, "new_narration": "", "change_visuals": False, "shots": [],
+                    "grade": "cold_dramatic", "camera_speed": "slower", "transition_out": "keep", "affected": ["etalonaje", "cámara"]}, u
         if tool == "youtube_metadata":
             return {"title": "La caída de Roma", "description": "Documental.", "tags": ["roma"], "thumbnail_text": "476"}, u
         raise AssertionError(tool)
@@ -104,7 +124,9 @@ class FakeImageGen:
     name, price_key = "openai_image", "image_gen_each"
 
     def generate(self, prompt, out, **kw):
-        Image.new("RGB", (1536, 1024), (120, 80, 40)).save(out)
+        import hashlib
+        h = hashlib.sha256(prompt.encode()).digest()
+        Image.new("RGB", (1536, 1024), (h[0], h[1], h[2])).save(out)     # distinct image per prompt
         return out
 
 
@@ -122,10 +144,25 @@ def fakes(media, tmp_path):
     runtime.PROVIDER_FACTORY = None
 
 
-def _drain(ctx, limit=200):
+def _drain(ctx, limit=300, approve=True):
+    """Run the worker until idle; auto-approves the first art proposal (the mandatory
+    creative gate) when approve=True, as the user would in the UI."""
+    from dertevideos.agents import art
+    from dertevideos.db import loads
     n = 0
-    while process_one(ctx, "w") and n < limit:
-        n += 1
+    while n < limit:
+        if process_one(ctx, "w"):
+            n += 1
+            continue
+        if not approve:
+            break
+        waiting = [r for r in ctx.db.all("SELECT id, state_json FROM productions WHERE status='running'")
+                   if (loads(r["state_json"]).get("art") or {}).get("status") == "awaiting"]
+        if not waiting:
+            break
+        for r in waiting:
+            st = loads(r["state_json"])["art"]
+            art.approve(ctx, r["id"], st["proposals"][0]["id"], "un poco más oscuro")
     return n
 
 
@@ -235,3 +272,36 @@ def test_license_normalisation():
     assert normalise_license("CC BY-ND 4.0")[1] is False
     assert normalise_license("Public domain")[:2] == ("pd", True)
     assert normalise_license("", "https://creativecommons.org/publicdomain/zero/1.0/")[0] == "cc0"
+
+
+def test_art_direction_gate_revision_and_bible(ctx, fakes):
+    from dertevideos.agents import art
+    uid, pid = _user_project(ctx)
+    prod = orchestrator.create_production(ctx, uid, pid, "Crea un documental de 30 segundos sobre la caída de Roma",
+                                          budget_usd=5, overrides={"resolution": "proxy"})
+    _drain(ctx, approve=False)
+    ov = orchestrator.overview(ctx, prod)
+    assert ov["art"]["status"] == "awaiting" and len(ov["art"]["proposals"]) == 3
+    assert all(len(p["images"]) == 2 and all(i["library_id"] for i in p["images"]) for p in ov["art"]["proposals"])
+    done = {t["key"] for t in ov["tasks"] if t["status"] == "done"}
+    assert {"director", "research", "script", "retention", "art_direction"} <= done       # text work proceeds meanwhile
+    assert not any(t["key"].startswith("scene:") for t in ov["tasks"])                      # nothing visual before approval
+    assert ctx.db.one("SELECT COUNT(*) n FROM cost_entries WHERE production_id=? AND agent='art_director' AND category='sketch'",
+                      (prod,))["n"] == 6
+    art.revise(ctx, prod, "Quiero el estilo número dos, pero con una iluminación más oscura")
+    _drain(ctx, approve=False)
+    ov = orchestrator.overview(ctx, prod)
+    assert ov["art"]["round"] == 2 and ov["art_history"] == 1 and ov["art"]["status"] == "awaiting"
+    # identical sketch prompts are reused from the library instead of paid again
+    assert ctx.db.one("SELECT COUNT(*) n FROM cost_entries WHERE production_id=? AND category='sketch'", (prod,))["n"] == 6
+    art.approve(ctx, prod, ov["art"]["proposals"][1]["id"], "más oscuro")
+    _drain(ctx)
+    ov = orchestrator.overview(ctx, prod)
+    assert ov["production"]["status"] == "completed"
+    assert ov["visual_bible"]["style_name"] == "Mármol y polvo" and ov["visual_bible"]["reference_images"]
+    types = {e["type"] for e in ctx.db.all("SELECT type FROM production_events WHERE production_id=?", (prod,))}
+    assert {"sketch_ready", "art_ready", "style_approved", "bible_ready", "scene_planned", "narration_ready",
+            "segment_rendered", "qc_done", "delivered"} <= types
+    sc = ov["scenes"][0]
+    assert sc["stage"] == "done" and sc["preview"]["preview"] == "preview.mp4" and sc["thumbs"]
+    assert ctx.storage.exists(f"productions/{prod}/{sc['preview']['dir']}/sprite.jpg".replace(f"productions/{prod}/productions/{prod}/", f"productions/{prod}/"))

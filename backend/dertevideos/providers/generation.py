@@ -43,6 +43,25 @@ class OpenAIImages:
         return out
 
 
+def _edits_with_refs(self, prompt: str, refs: list[Path], out: Path, *, size: str = "1536x1024", quality: str = "high") -> Path:
+    """gpt-image-1 image edits with reference images (character/set consistency)."""
+    files = [("image[]", (p.name, open(p, "rb"), "image/png")) for p in refs[:4]]
+    try:
+        r = requests.post("https://api.openai.com/v1/images/edits", headers={"Authorization": f"Bearer {self.key}"}, timeout=300,
+                          files=files, data={"model": self.model, "prompt": prompt, "size": size, "quality": quality})
+    finally:
+        for _, f in files:
+            f[1].close()
+    if r.status_code != 200:
+        raise GenerationError(f"OpenAI Images edits {r.status_code}: {r.text[:300]}")
+    d = r.json()["data"][0]
+    out.write_bytes(base64.b64decode(d["b64_json"]) if d.get("b64_json") else requests.get(d["url"], timeout=120).content)
+    return out
+
+
+OpenAIImages.generate_with_refs = _edits_with_refs
+
+
 class RunwayVideo:
     """Runway image-to-video (task API with polling)."""
     name, price_key = "runway", "video_gen_per_second"

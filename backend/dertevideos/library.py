@@ -36,7 +36,10 @@ def sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
-def dhash_image(img: Image.Image) -> str:
+def dhash_image(img: Image.Image) -> str | None:
+    small = np.asarray(img.convert("L").resize((64, 64)), dtype=np.float32)
+    if small.std() < 6:          # flat/near-uniform frames carry no identity: no perceptual dedupe
+        return None
     g = img.convert("L").resize((9, 8), Image.LANCZOS)
     a = np.asarray(g, dtype=np.int16)
     bits = (a[:, 1:] > a[:, :-1]).flatten()

@@ -763,6 +763,19 @@ async def index(request: Request):
     return FileResponse(WEB_DIR / "index.html")
 
 
+async def service_worker(request: Request):
+    r = FileResponse(WEB_DIR / "sw.js", media_type="application/javascript")
+    r.headers["Cache-Control"] = "no-cache"
+    r.headers["Service-Worker-Allowed"] = "/"
+    return r
+
+
+async def manifest(request: Request):
+    r = FileResponse(WEB_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+    r.headers["Cache-Control"] = "no-cache"
+    return r
+
+
 async def health(request: Request):
     ctx_of(request).db.one("SELECT 1")
     return JSONResponse({"ok": True})
@@ -772,6 +785,8 @@ def create_app(ctx: svc.Context | None = None) -> Starlette:
     routes = [
         Route("/", index),
         Route("/healthz", health),
+        Route("/sw.js", service_worker),
+        Route("/manifest.webmanifest", manifest),
         Route("/api/auth/register", register, methods=["POST"]),
         Route("/api/auth/login", login, methods=["POST"]),
         Route("/api/auth/logout", logout, methods=["POST"]),

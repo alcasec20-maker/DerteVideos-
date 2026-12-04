@@ -28,10 +28,15 @@ def _owned_production(request: Request, user: dict) -> dict:
 async def estimate(request: Request):
     ctx = ctx_of(request)
     u = current_user(request)
-    cmd = request.query_params.get("command", "")
+    q = request.query_params
+    cmd = q.get("command", "")
+    try:
+        dur = float(q["duration_s"]) if q.get("duration_s") else None
+    except ValueError:
+        return err(400, "duración inválida")
     blockers, avail = orchestrator.preflight(ctx, u["id"])
-    return JSONResponse({"estimate": orchestrator.estimate(cmd, {"resolution": "4k", "fps": 24}, avail),
-                         "blockers": blockers, "availability": avail})
+    est = orchestrator.estimate(cmd, {"resolution": q.get("resolution", "4k"), "fps": 24}, avail, duration_s=dur)
+    return JSONResponse({"estimate": est, "blockers": blockers, "availability": avail})
 
 
 async def create(request: Request):
@@ -52,9 +57,22 @@ async def create(request: Request):
     if mode not in ("autonomous", "manual"):
         return err(400, "modo inválido")
     overrides = {k: v for k, v in (d.get("overrides") or {}).items()
-                 if k in ("resolution", "aspect", "fps", "burn_subtitles", "quality_crf")}
+                 if k in ("resolution", "aspect", "fps", "burn_subtitles", "quality_crf", "duration_s", "language", "style")}
     if overrides.get("resolution") not in (None, "720p", "1080p", "4k"):
         return err(400, "resolución inválida")
+    if overrides.get("aspect") not in (None, "16:9", "9:16", "1:1"):
+        return err(400, "formato inválido")
+    if overrides.get("language") not in (None, "es-ES", "es-419", "en-US"):
+        return err(400, "idioma inválido")
+    if "duration_s" in overrides:
+        try:
+            overrides["duration_s"] = float(overrides["duration_s"])
+        except (TypeError, ValueError):
+            return err(400, "duración inválida")
+        if not 30 <= overrides["duration_s"] <= 3600:
+            return err(400, "duración fuera de rango (30 s – 60 min)")
+    if "style" in overrides:
+        overrides["style"] = str(overrides["style"])[:200]
     pid = d.get("project_id")
     if pid:
         if not ctx.db.one("SELECT 1 FROM projects WHERE id=? AND owner_id=?", (pid, u["id"])):
@@ -72,7 +90,11 @@ async def list_productions(request: Request):
     u = current_user(request)
     rows = ctx_of(request).db.all(
         "SELECT p.id, p.command, p.status, p.budget_usd, p.created_at, p.finished_at, p.output_asset_id, p.project_id, "
-        "json_extract(p.spec_json,'$.director.title') AS title, "
+        "json_extract(p.spec_json,'$.director.title') AS title, json_extract(p.state_json,'$.art.status') AS art_status, json_extract(p.spec_json,'$.settings.resolution') AS resolution, "
+        "(SELECT json_extract(t.output_json,'$.files.jpg') FROM production_tasks t WHERE t.production_id=p.id AND t.key='delivery' "
+        " AND t.status='done') AS thumb_asset_id, (SELECT a.duration_s FROM assets a WHERE a.id=p.output_asset_id) AS duration_s, "
+        "(SELECT COUNT(*) FROM production_tasks t WHERE t.production_id=p.id AND t.key LIKE 'scene:%:render') AS scenes_total, "
+        "(SELECT COUNT(*) FROM production_tasks t WHERE t.production_id=p.id AND t.key LIKE 'scene:%:render' AND t.status='done') AS scenes_done, "
         "(SELECT COALESCE(SUM(amount_usd),0) FROM cost_entries c WHERE c.production_id=p.id AND c.kind='actual') AS spent_usd "
         "FROM productions p WHERE owner_id=? ORDER BY created_at DESC LIMIT 100", (u["id"],))
     return JSONResponse(rows)
@@ -116,18 +138,63 @@ async def library_list(request: Request):
     u = current_user(request)
     q = request.query_params.get("q", "").strip()
     kind = request.query_params.get("kind")
+    has_more = False
     if q:
         rows = library.search(ctx, u["id"], q, kinds=[kind] if kind else None, limit=60, min_score=0.05)
     else:
         sql, params = "SELECT * FROM library_assets WHERE owner_id=?", [u["id"]]
         if kind:
             sql += " AND kind=?"; params.append(kind)
-        rows = ctx.db.all(sql + " ORDER BY created_at DESC LIMIT 200", tuple(params))
+        try:
+            limit = max(1, min(120, int(request.query_params.get("limit", 48))))
+            offset = max(0, int(request.query_params.get("offset", 0)))
+        except ValueError:
+            return err(400, "paginación inválida")
+        rows = ctx.db.all(sql + " ORDER BY created_at DESC LIMIT ? OFFSET ?", (*params, limit + 1, offset))
+        has_more = len(rows) > limit
+        rows = rows[:limit]
     stats = ctx.db.one("SELECT COUNT(*) n, COALESCE(SUM(acquisition_cost_usd),0) cost, COALESCE(SUM(usage_count),0) uses "
                        "FROM library_assets WHERE owner_id=?", (u["id"],))
     saved = ctx.db.one("SELECT COALESCE(SUM(saved_usd),0) s FROM library_usage lu JOIN library_assets la ON la.id=lu.library_asset_id "
                        "WHERE la.owner_id=?", (u["id"],))
-    return JSONResponse({"items": [library.public(r) for r in rows], "stats": {**stats, "saved_usd": saved["s"]}})
+    return JSONResponse({"items": [library.public(r) for r in rows], "stats": {**stats, "saved_usd": saved["s"]},
+                         "has_more": has_more})
+
+
+async def library_thumb(request: Request):
+    """Lightweight cached JPEG thumbnail (never streams the original to the gallery)."""
+    import asyncio
+    ctx = ctx_of(request)
+    u = current_user(request)
+    r = ctx.db.one("SELECT * FROM library_assets WHERE id=? AND owner_id=?", (request.path_params["lid"], u["id"]))
+    if not r:
+        raise HTTPException(404, "No encontrado")
+    key = f"library/{u['id']}/{r['id']}/thumb.jpg"
+    if not ctx.storage.exists(key):
+        if r["kind"] not in ("image", "map", "texture", "video", "animation", "character", "set"):
+            raise HTTPException(404, "Sin miniatura")
+        src, dst = ctx.storage.local_path(r["storage_key"]), ctx.storage.local_path(key)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        def make():
+            if r["kind"] in ("video", "animation"):
+                import subprocess
+                at = min(1.0, (r["duration_s"] or 2) / 3)
+                subprocess.run([ctx.settings.ffmpeg_bin, "-loglevel", "error", "-y", "-ss", f"{at:.2f}", "-i", str(src), "-frames:v", "1",
+                                "-vf", "scale=480:-2", "-q:v", "5", str(dst)], timeout=60, check=True)
+            else:
+                from PIL import Image
+                with Image.open(src) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((480, 480))
+                    im.save(dst, "JPEG", quality=78, optimize=True)
+        try:
+            await asyncio.to_thread(make)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(404, "Miniatura no disponible") from e
+    resp = FileResponse(ctx.storage.local_path(key), media_type="image/jpeg")
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
 
 
 async def library_file(request: Request):
@@ -286,7 +353,198 @@ async def budget(request: Request):
                          "productions": n, "saved_usd": round(saved, 4), "prices": costs.prices()})
 
 
+# ---------------------------------------------------------------- art direction
+
+async def art_action(request: Request):
+    from ..agents import art
+    ctx = ctx_of(request)
+    u = current_user(request)
+    p = _owned_production(request, u)
+    act = request.path_params["action"]
+    d = await body_json(request)
+    try:
+        if act == "approve":
+            art.approve(ctx, p["id"], str(d.get("proposal_id", "")), d.get("notes"))
+        elif act == "revise":
+            fb = str(d.get("feedback", "")).strip()
+            if len(fb) < 3 and not d.get("combine") and not d.get("reference"):
+                return err(400, "Describe qué quieres cambiar")
+            art.revise(ctx, p["id"], fb or "Combina las propuestas indicadas", combine=[str(x) for x in d.get("combine") or []][:3],
+                       reference=d.get("reference"))
+        elif act == "reject":
+            art.revise(ctx, p["id"], "El usuario rechaza las tres propuestas: crea tres direcciones completamente distintas a las anteriores. "
+                       + str(d.get("feedback", ""))[:1500])
+        else:
+            raise HTTPException(404, "acción desconocida")
+    except ValueError as e:
+        return err(409, str(e))
+    ctx.db.audit(u["id"], f"art.{act}", p["id"])
+    return JSONResponse(orchestrator.overview(ctx, p["id"]))
+
+
+async def art_reference(request: Request):
+    """Upload an artistic reference image (stored in the library, scoped to this project)."""
+    ctx = ctx_of(request)
+    u = current_user(request)
+    p = _owned_production(request, u)
+    tmpdir = Path(tempfile.mkdtemp(dir=ctx.settings.work_dir))
+    dest = tmpdir / "reference.img"
+    total = 0
+    with open(dest, "wb") as f:
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > 25 * 1024 * 1024:
+                raise HTTPException(413, "Imagen demasiado grande (máx. 25 MB)")
+            f.write(chunk)
+    try:
+        from PIL import Image
+        with Image.open(dest) as im:
+            im.verify()
+    except Exception:  # noqa: BLE001
+        return err(400, "El archivo no es una imagen válida")
+    lid, _ = library.add_to_library(ctx, u["id"], dest, kind="image", provider="user_upload", license="user_owned",
+                                    tags="referencia artística", description="Referencia artística aportada por el usuario",
+                                    project_scope=[p["project_id"]], filename=request.query_params.get("filename", "referencia.jpg"))
+    dest.unlink(missing_ok=True)
+    return JSONResponse({"library_id": lid}, status_code=201)
+
+
+# ---------------------------------------------------------------- live studio
+
+async def events_stream(request: Request):
+    """Server-Sent Events: real production events. Resumes from Last-Event-ID / ?after=."""
+    import asyncio
+    from starlette.responses import StreamingResponse
+    ctx = ctx_of(request)
+    u = current_user(request)
+    p = _owned_production(request, u)
+    try:
+        after = int(request.headers.get("last-event-id") or request.query_params.get("after") or 0)
+    except ValueError:
+        after = 0
+    pid = p["id"]
+
+    async def gen():
+        nonlocal after
+        idle = 0
+        yield "retry: 3000\n\n"
+        for _ in range(60 * 25):          # ~25 min per connection; EventSource reconnects automatically
+            if await request.is_disconnected():
+                break
+            rows = ctx.db.all("SELECT id, type, scene, agent, message, created_at FROM production_events WHERE production_id=? AND id>? "
+                              "ORDER BY id LIMIT 100", (pid, after))
+            for r in rows:
+                after = r["id"]
+                yield f"id: {r['id']}\nevent: production\ndata: {dumps(r)}\n\n"
+            if rows:
+                idle = 0
+            else:
+                idle += 1
+                if idle % 15 == 0:
+                    yield ": keep-alive\n\n"
+            await asyncio.sleep(1)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", "Connection": "keep-alive"})
+
+
+async def production_media(request: Request):
+    """Serves preview media (proxy, thumbs, sprites) under this production's storage prefix only."""
+    ctx = ctx_of(request)
+    u = current_user(request)
+    p = _owned_production(request, u)
+    rel = request.path_params["path"]
+    if ".." in rel.split("/"):
+        raise HTTPException(400, "ruta inválida")
+    key = f"productions/{p['id']}/{rel}"
+    try:
+        path = ctx.storage.local_path(key)
+    except ValueError as e:
+        raise HTTPException(400, "ruta inválida") from e
+    if not path.exists():
+        raise HTTPException(404, "No disponible todavía")
+    resp = FileResponse(path)
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
+
+
+async def scene_frame(request: Request):
+    """On-demand frame extraction from a rendered scene (cached, never pre-extracts every frame)."""
+    import asyncio
+    from ..media.segments import extract_frame
+    ctx = ctx_of(request)
+    u = current_user(request)
+    p = _owned_production(request, u)
+    n = int(request.path_params["scene"])
+    try:
+        t = max(0.0, float(request.query_params.get("t", 0)))
+        h = int(request.query_params.get("h", 480))
+    except ValueError:
+        return err(400, "parámetros inválidos")
+    if h not in (360, 480, 720):
+        h = 480
+    r = ctx.db.one("SELECT output_json FROM production_tasks WHERE production_id=? AND key=? AND status='done'", (p["id"], f"scene:{n}:render"))
+    out = loads(r["output_json"]) if r else {}
+    src = out.get("path")
+    if not src or not Path(src).exists():
+        raise HTTPException(404, "Escena aún no renderizada")
+    t = min(t, max(0.0, float(out.get("duration") or 0) - 0.05))
+    key = f"productions/{p['id']}/frames/s{n:03d}_{out.get('cache_key', 'x')}_{h}_{int(round(t * 1000))}.jpg"
+    path = ctx.storage.local_path(key)
+    if not path.exists():
+        try:
+            await asyncio.to_thread(extract_frame, Path(src), path, t, h, ctx.settings.ffmpeg_bin)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, "No se pudo extraer el fotograma") from e
+    resp = FileResponse(path, media_type="image/jpeg")
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
+
+
+async def scene_modify(request: Request):
+    from ..agents import creative
+    ctx = ctx_of(request)
+    u = current_user(request)
+    p = _owned_production(request, u)
+    n = int(request.path_params["scene"])
+    d = await body_json(request)
+    try:
+        if d.get("plan_id"):
+            res = creative.apply(ctx, p["id"], str(d["plan_id"]))
+            ctx.db.audit(u["id"], "scene.modify", p["id"], scene=n)
+            return JSONResponse({"applied": res, "overview": orchestrator.overview(ctx, p["id"])})
+        instr = str(d.get("instruction", "")).strip()
+        if len(instr) < 4:
+            return err(400, "Describe el cambio que quieres en esta escena")
+        return JSONResponse(creative.plan(ctx, p["id"], n, instr[:1500]))
+    except ValueError as e:
+        return err(409, str(e))
+
+
+async def scene_versions(request: Request):
+    from ..agents import creative
+    ctx = ctx_of(request)
+    u = current_user(request)
+    p = _owned_production(request, u)
+    n = int(request.path_params["scene"])
+    if request.method == "POST":
+        d = await body_json(request)
+        try:
+            creative.restore(ctx, p["id"], n, int(d.get("version", 0)))
+        except ValueError as e:
+            return err(409, str(e))
+        return JSONResponse(orchestrator.overview(ctx, p["id"]))
+    return JSONResponse(creative.versions(ctx, p["id"], n))
+
+
 ROUTES = [
+    Route("/api/productions/{prid}/art/reference", art_reference, methods=["PUT"]),
+    Route("/api/productions/{prid}/art/{action:str}", art_action, methods=["POST"]),
+    Route("/api/productions/{prid}/events", events_stream),
+    Route("/api/productions/{prid}/media/{path:path}", production_media),
+    Route("/api/productions/{prid}/scenes/{scene:int}/frame", scene_frame),
+    Route("/api/productions/{prid}/scenes/{scene:int}/modify", scene_modify, methods=["POST"]),
+    Route("/api/productions/{prid}/scenes/{scene:int}/versions", scene_versions, methods=["GET", "POST"]),
     Route("/api/productions/estimate", estimate),
     Route("/api/productions", list_productions, methods=["GET"]),
     Route("/api/productions", create, methods=["POST"]),
@@ -296,6 +554,7 @@ ROUTES = [
     Route("/api/library", library_list),
     Route("/api/library/import", library_import, methods=["PUT"]),
     Route("/api/library/{lid}/file", library_file),
+    Route("/api/library/{lid}/thumb", library_thumb),
     Route("/api/acquisitions", acquisitions),
     Route("/api/acquisitions/{qid}/dismiss", acquisition_dismiss, methods=["POST"]),
     Route("/api/providers", providers),

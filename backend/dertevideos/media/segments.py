@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .grade import finishing_filters, write_cube
+from .locks import ffmpeg_threads
 from .music import bed_filter
 
 LEAD_IN = 0.5      # visual time before narration starts in a scene
@@ -223,7 +224,7 @@ def render_scene(plan: ScenePlan, out: Path, workdir: Path, *, W: int, H: int, f
     filters.append(f"[vc]{vchain}[vout]")
     filters.append(f"[ac]atrim=duration={D:.3f}[aout]")
     args += ["-filter_complex", ";".join(filters), "-map", "[vout]", "-map", "[aout]", "-t", f"{D:.3f}",
-             "-c:v", "libx264", "-preset", os.environ.get("DV_SEGMENT_PRESET", "veryfast"), "-crf", str(crf),
+             "-c:v", "libx264", "-preset", os.environ.get("DV_SEGMENT_PRESET", "veryfast"), "-crf", str(crf), *ffmpeg_threads(),
              "-pix_fmt", "yuv420p", "-r", str(fps), "-c:a", "aac", "-b:a", "256k", "-ar", "48000", str(out)]
     _run(args, workdir)
     return {"path": str(out), "duration": D, "shot_durations": durs}
@@ -349,10 +350,38 @@ def assemble(segments: list[dict], out: Path, workdir: Path, *, W: int, H: int, 
     if encoder == "nvenc":
         args += ["-c:v", "h264_nvenc", "-preset", "p6", "-cq", str(quality_crf), "-b:v", "0"]
     else:
-        args += ["-c:v", "libx264", "-preset", os.environ.get("DV_FFMPEG_PRESET", "veryfast"), "-crf", str(quality_crf),
+        args += ["-c:v", "libx264", "-preset", os.environ.get("DV_FFMPEG_PRESET", "veryfast"), "-crf", str(quality_crf), *ffmpeg_threads(),
                  "-profile:v", "high", "-tune", "film"]
     args += ["-pix_fmt", "yuv420p", "-r", str(fps), "-g", str(fps * 2), "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
              "-movflags", "+faststart", "-t", f"{total:.3f}", "master.mp4"]
     _run(args, workdir)
     return {"path": str(workdir / "master.mp4"), "duration": total, "offsets": offsets, "cues": len(cues),
             "srt": str(workdir / "subs.srt"), "vtt": str(workdir / "subs.vtt"), "words": len(all_words)}
+
+
+def make_previews(segment: Path, outdir: Path, *, duration: float, ffmpeg_bin: str = "ffmpeg", height: int = 480,
+                  sprite_frames: int = 12) -> dict:
+    """Lightweight preview assets for the Live Studio: a 480p H.264 proxy, a poster
+    frame and ONE sprite sheet (grouped thumbnails) instead of individual frames."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    proxy, thumb, sprite = outdir / "preview.mp4", outdir / "thumb.jpg", outdir / "sprite.jpg"
+    _run([ffmpeg_bin, "-hide_banner", "-y", "-nostdin", "-i", str(segment), "-vf", f"scale=-2:{height}", "-c:v", "libx264",
+          "-preset", "veryfast", "-crf", "30", *ffmpeg_threads(), "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(proxy)], outdir)
+    _run([ffmpeg_bin, "-hide_banner", "-y", "-nostdin", "-ss", f"{max(0.0, duration * 0.4):.2f}", "-i", str(segment), "-frames:v", "1",
+          "-vf", "scale=640:-2", "-q:v", "4", str(thumb)], outdir)
+    n = max(4, min(sprite_frames, int(duration)))
+    interval = max(0.25, duration / n)
+    cols = 4
+    rows = (n + cols - 1) // cols
+    _run([ffmpeg_bin, "-hide_banner", "-y", "-nostdin", "-i", str(proxy), "-vf",
+          f"fps=1/{interval:.3f},scale=240:-2,tile={cols}x{rows}", "-frames:v", "1", "-q:v", "5", str(sprite)], outdir)
+    return {"preview": proxy.name, "thumb": thumb.name, "sprite": sprite.name,
+            "sprite_meta": {"cols": cols, "rows": rows, "count": n, "interval": round(interval, 3), "tile_w": 240}}
+
+
+def extract_frame(src: Path, out: Path, t: float, height: int = 480, ffmpeg_bin: str = "ffmpeg") -> Path:
+    """On-demand single-frame extraction (cached by caller)."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _run([ffmpeg_bin, "-hide_banner", "-y", "-nostdin", "-ss", f"{max(0.0, t):.3f}", "-i", str(src), "-frames:v", "1",
+          "-vf", f"scale=-2:{height}", "-q:v", "4", str(out)], out.parent, timeout=60)
+    return out

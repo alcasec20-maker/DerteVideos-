@@ -49,22 +49,25 @@ def scene_data(rt: Runtime, n: int) -> dict:
 def director(rt: Runtime, task: dict, hb) -> dict:
     cmd = rt.prod["command"]
     req = parse_request(cmd)
+    o = rt.spec.get("overrides", {})
     explicit_duration = not any("duración" in w for w in req.warnings)
+    if o.get("duration_s"):
+        req.duration_s, explicit_duration = float(o["duration_s"]), True
     avail = availability(rt.creds, rt.providers)
     hb(0.2, "definiendo la producción")
     data = rt.llm("director", system=prompts.DIRECTOR, tool="production_spec", schema=schemas.DIRECTOR, task_id=task["id"],
                   prompt={"orden": cmd, "parametros_detectados": req.to_dict(), "proveedores_disponibles": avail,
                           "valores_por_defecto": {"formato": "documental YouTube 12–15 min", "resolucion": "3840x2160",
-                                                  "aspecto": "16:9", "idioma": "es-ES"}}, max_tokens=9000)
+                                                  "aspecto": "16:9", "idioma": "es-ES"},
+                          "preferencias_usuario": {k: o[k] for k in ("style", "language", "duration_s") if o.get(k)}}, max_tokens=9000)
     duration = req.duration_s if explicit_duration else min(900.0, max(720.0, float(data.get("duration_s") or 810)))
     duration = max(30.0, min(3600.0, duration))
-    o = rt.spec.get("overrides", {})
     settings = {
         "duration_s": duration,
         "aspect": o.get("aspect") or (req.aspect if re.search(r"9:16|vertical|tiktok|shorts|reels", cmd, re.I) else "16:9"),
         "resolution": o.get("resolution") or ("1080p" if re.search(r"1080", cmd) else "4k"),
         "fps": int(o.get("fps") or (req.fps if re.search(r"\d+\s*fps", cmd, re.I) else 24)),
-        "language": req.language or "es-ES",
+        "language": o.get("language") or req.language or "es-ES",
         "burn_subtitles": bool(o.get("burn_subtitles", False)),
         "quality_crf": int(o.get("quality_crf", 17)),
     }
@@ -206,7 +209,8 @@ def cinematographer(rt: Runtime, task: dict, hb) -> dict:
         part = flat[i:i + batch]
         hb(0.1 + 0.8 * i / max(1, len(flat)), f"storyboard escenas {part[0]['scene']}–{part[-1]['scene']}")
         sb = rt.llm("cinematographer", system=prompts.CINEMATOGRAPHER, tool="storyboard", schema=schemas.STORYBOARD,
-                    task_id=task["id"], prompt={"biblia_de_estilo": d["style_bible"], "estrategia_visual": d.get("visual_strategy"),
+                    task_id=task["id"], prompt={"biblia_de_estilo": d["style_bible"], "biblia_visual": rt.spec.get("visual_bible"),
+                                                "estrategia_visual": d.get("visual_strategy"),
                                                 "lugares": dossier.get("places", []), "cronologia": dossier.get("timeline", []),
                                                 "proveedores": availability(rt.creds, rt.providers),
                                                 "escenas": [{k: s.get(k) for k in ("scene", "seq_title", "narration", "visual_intent", "emotion")}
@@ -342,6 +346,7 @@ def narrator(rt: Runtime, task: dict, hb) -> dict:
     rt.ctx.db.execute("INSERT OR REPLACE INTO narration_cache (cache_key, owner_id, provider, storage_key, duration_s, words_json, "
                       "timing_source, cost_usd, hits, created_at) VALUES (?,?,?,?,?,?,?,?,0,?)",
                       (key, rt.owner, name, skey, info.duration_s, dumps(words), source, est, now_iso()))
+    rt.event("narration_ready", f"Narración lista · escena {n} ({info.duration_s or 0:.1f} s)", scene=n, agent="narrator")
     return {"key": skey, "duration": info.duration_s, "words": words, "timing_source": source, "provider": name, "voice": voice}
 
 
@@ -508,9 +513,11 @@ def generate_image(rt: Runtime, shot: dict, scene: int, task_id: str) -> dict | 
     prompt = shot.get("generation_prompt") or shot.get("description", "")
     sb = rt.spec["director"]["style_bible"]
     looks = "; ".join(f"{c['name']}: {c['look']}" for c in sb.get("characters", []) if c["name"].lower() in prompt.lower())
-    full = (f"{prompt}. Estilo: {sb.get('visual_style', '')}. Paleta: {sb.get('palette', '')}. {looks}. "
-            "Fotograma cinematográfico realista de película histórica, lente anamórfica, luz motivada, profundidad de campo, "
-            "texturas y vestuario fieles a la época, composición 16:9, sin texto, sin marcas de agua, sin aspecto de ilustración.")
+    master = sb.get("master_prompt_image") or ("Fotograma cinematográfico realista de película histórica, lente anamórfica, luz motivada, "
+                                               "profundidad de campo, texturas y vestuario fieles a la época")
+    avoid = "; ".join(sb.get("avoid", [])[:8])
+    full = (f"{master}. {prompt}. Estilo: {sb.get('visual_style', '')}. Paleta: {sb.get('palette', '')}. {looks}. "
+            f"Composición 16:9, sin texto, sin marcas de agua. Evitar: {avoid}.")
     qv = rt.semantic(prompt, agent="generator")
     hits = library.search(rt.ctx, rt.owner, prompt, kinds=["image"], project_id=rt.project_id, exclude=_used_in_production(rt),
                           limit=1, min_score=0.5 if qv is not None else 0.45, query_vec=qv)
@@ -528,9 +535,21 @@ def generate_image(rt: Runtime, shot: dict, scene: int, task_id: str) -> dict | 
         return None
     out = Path(tempfile.mkdtemp(dir=rt.workdir("generated"))) / f"gen_s{scene}.png"
     ok = False
+    refs = []
+    for lid in (sb.get("reference_images") or [])[:3]:
+        try:
+            refs.append(library.local_path(rt.ctx, lid))
+        except KeyError:
+            pass
     for attempt in range(2):
         try:
-            gen.generate(full, out, quality=quality)
+            if refs and hasattr(gen, "generate_with_refs") and attempt == 0:
+                try:
+                    gen.generate_with_refs(full, refs, out, quality=quality)   # visual consistency with approved sketches
+                except Exception:  # noqa: BLE001 - fall back to plain generation
+                    gen.generate(full, out, quality=quality)
+            else:
+                gen.generate(full, out, quality=quality)
             ok = True
             break
         except TypeError:
@@ -545,6 +564,7 @@ def generate_image(rt: Runtime, shot: dict, scene: int, task_id: str) -> dict | 
         budget.release(rt.ctx, rid)
         return None
     rt.charge("generator", gen.name, "image_gen", price, scene=scene, task_id=task_id, reservation=rid, quality=quality)
+    rt.event("image_generated", f"Recreación generada · escena {scene}", scene=scene, agent="generator")
     lid, _ = library.add_to_library(rt.ctx, rt.owner, out, kind="image", provider=gen.name, license="generated",
                                     tags=["recreación", "generated", *(shot.get("search_query") or "").split()],
                                     description=prompt, era=shot.get("era"), location=shot.get("location"),
@@ -597,6 +617,7 @@ def generate_video(rt: Runtime, shot: dict, scene: int, task_id: str, first_fram
         return None
     rt.charge("generator", gen.name, "video_gen", price, scene=scene, task_id=task_id, reservation=rid,
               model=getattr(gen, "model", ""))
+    rt.event("video_generated", f"Vídeo IA generado · escena {scene}", scene=scene, agent="generator")
     lid, _ = library.add_to_library(rt.ctx, rt.owner, out, kind="video", provider=gen.name, license="generated",
                                     tags=["recreación", "generated video", *(shot.get("search_query") or "").split()],
                                     description=prompt, era=shot.get("era"), location=shot.get("location"), acquisition_cost_usd=price)
@@ -638,6 +659,14 @@ def _base_map(rt: Runtime) -> tuple[Path | None, list[float] | None]:
 
 
 def animate(rt: Runtime, shot: dict, scene: int, k: int, seconds: float, plate: str | None = None) -> dict:
+    from ..media.locks import heavy_slot
+    with heavy_slot(rt.ctx.settings.data_dir):
+        r = _animate(rt, shot, scene, k, seconds, plate)
+    rt.event("animation_done", f"Animación {shot['visual_type']} · escena {scene}", scene=scene, agent="animator")
+    return r
+
+
+def _animate(rt: Runtime, shot: dict, scene: int, k: int, seconds: float, plate: str | None = None) -> dict:
     W, H, fps = _size(rt)
     out = rt.workdir("motion") / f"s{scene:03d}_{k}.mp4"
     vt = shot["visual_type"]
@@ -723,10 +752,35 @@ def assets(rt: Runtime, task: dict, hb) -> dict:
                 r["has_audio"] = probe_mod.probe(Path(r["path"]), rt.ctx.settings.ffprobe_bin).has_audio
             except Exception:  # noqa: BLE001
                 r["has_audio"] = False
+        r["thumb"] = _shot_thumb(rt, r, n, k)
+        if r.get("provider") not in (None, "motion_engine"):
+            rt.event("resource_found", f"Escena {n} · plano {k + 1}: {r.get('note') or r.get('provider')}", scene=n, agent="assets",
+                     thumb=r["thumb"])
         out.append({**r, "camera": sh.get("camera", "drift"), "weight": float(sh.get("weight", 1)),
                     "speed": float(sh.get("speed", 1)), "overlay_text": sh.get("overlay_text", ""),
                     "visual_type": vt, "description": sh.get("description", "")})
+    rt.event("scene_assets_ready", f"Escena {n}: recursos listos ({len(out)} planos)", scene=n, agent="assets")
     return {"shots": out}
+
+
+def _shot_thumb(rt: Runtime, r: dict, n: int, k: int) -> str | None:
+    """Small JPEG for the live filmstrip (one per shot; no per-frame storage)."""
+    key = f"productions/{rt.pid}/thumbs/s{n:03d}_{k}.jpg"
+    dst = rt.ctx.storage.local_path(key)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if r["type"] == "image":
+            from PIL import Image
+            with Image.open(r["path"]) as im:
+                im = im.convert("RGB")
+                im.thumbnail((480, 480))
+                im.save(dst, "JPEG", quality=78)
+        else:
+            subprocess.run([rt.ctx.settings.ffmpeg_bin, "-loglevel", "error", "-y", "-ss", "0.6", "-i", r["path"], "-frames:v", "1",
+                            "-vf", "scale=480:-2", "-q:v", "5", str(dst)], timeout=60, check=True)
+        return key
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ============================================================ 09 Music & sound
@@ -830,9 +884,11 @@ def editor(rt: Runtime, task: dict, hb) -> dict:
                                 "grade": plan.grade, "size": [W, H, fps], "fi": plan.fade_in_black, "fo": plan.fade_out_black})
         out = rt.workdir("segments") / f"scene_{n:03d}_{key}.mp4"
         if not out.exists():
-            hb(0.1 + attempt * 0.3, f"renderizando escena {n} ({W}x{H})")
-            seg.render_scene(plan, out, rt.workdir("segwork", f"s{n}_{key}"), W=W, H=H, fps=fps,
-                             ffmpeg_bin=rt.ctx.settings.ffmpeg_bin, font_file=motion.font_path(motion.SERIF))
+            from ..media.locks import heavy_slot
+            with heavy_slot(rt.ctx.settings.data_dir, on_wait=lambda: hb(None, "esperando turno de render (servidor ocupado)")):
+                hb(0.1 + attempt * 0.3, f"renderizando escena {n} ({W}x{H})")
+                seg.render_scene(plan, out, rt.workdir("segwork", f"s{n}_{key}"), W=W, H=H, fps=fps,
+                                 ffmpeg_bin=rt.ctx.settings.ffmpeg_bin, font_file=motion.font_path(motion.SERIF))
         else:
             hb(0.5, "segmento en caché")
         hb(0.8, "control de calidad del segmento")
@@ -843,10 +899,13 @@ def editor(rt: Runtime, task: dict, hb) -> dict:
         problems = [f for f in rep["findings"] if f["code"] in ("resolution", "decode", "fps")]
         dup = _duplicate_check(rt, n, out, plan.duration) if attempt == 0 else None
         if not blacks and not problems and not dup:
-            return {"path": str(out), "duration": plan.duration, "cache_key": key, "qc": rep, "attempts": attempt + 1}
+            prev = _previews(rt, n, out, plan.duration, key)
+            rt.event("qc_done", f"Escena {n}: control de calidad superado", scene=n, agent="qc")
+            return {"path": str(out), "duration": plan.duration, "cache_key": key, "qc": rep, "attempts": attempt + 1, "previews": prev}
         if attempt == 2:
             rt.note("qc", f"Escena {n}: incidencias persistentes tras correcciones: {[b for b in blacks] or problems or dup}", n)
-            return {"path": str(out), "duration": plan.duration, "cache_key": key, "qc": rep, "attempts": 3, "unresolved": True}
+            return {"path": str(out), "duration": plan.duration, "cache_key": key, "qc": rep, "attempts": 3, "unresolved": True,
+                    "previews": _previews(rt, n, out, plan.duration, key)}
         # targeted fix: re-resolve visuals for this scene only, excluding the assets that caused the issue
         bad = {s.get("library_id") for s in visuals["shots"] if s.get("library_id")} if (blacks or dup) else set()
         rt.note("qc", f"Escena {n}: {'negros' if blacks else 'repetición visual' if dup else 'formato'} detectado; se sustituyen recursos", n)
@@ -854,6 +913,19 @@ def editor(rt: Runtime, task: dict, hb) -> dict:
         rt.ctx.db.execute("UPDATE production_tasks SET output_json=? WHERE production_id=? AND key=?",
                           (dumps(new_vis), rt.pid, f"scene:{n}:visuals"))
     raise AgentError("no alcanzable")
+
+
+def _previews(rt: Runtime, n: int, seg_path: Path, duration: float, key: str) -> dict | None:
+    rel = f"productions/{rt.pid}/previews/s{n:03d}_{key}"
+    outdir = rt.ctx.storage.local_path(rel + "/x").parent
+    try:
+        meta = seg.make_previews(seg_path, outdir, duration=duration, ffmpeg_bin=rt.ctx.settings.ffmpeg_bin)
+    except Exception as e:  # noqa: BLE001
+        rt.note("preview", f"Previsualización no disponible ({type(e).__name__})", n)
+        return None
+    prev = {"dir": rel, **meta, "duration": duration}
+    rt.event("segment_rendered", f"Escena {n} renderizada · previsualización disponible", scene=n, agent="editor", preview=rel)
+    return prev
 
 
 def _frame_hashes(path: Path, duration: float, ffmpeg_bin: str) -> list[str]:
@@ -871,7 +943,9 @@ def _frame_hashes(path: Path, duration: float, ffmpeg_bin: str) -> list[str]:
             with Image.open(fr) as im:
                 if float(np.asarray(im.convert("L")).std()) < 18:
                     continue
-                out.append(library.dhash_image(im))
+                hsh = library.dhash_image(im)
+                if hsh:
+                    out.append(hsh)
     return out
 
 
@@ -928,7 +1002,10 @@ def assemble(rt: Runtime, task: dict, hb) -> dict:
     sfx = [{"path": x["path"], "at": offsets[pos[x["scene"]]] + 0.2, "volume": 0.45} for x in snd.get("sfx", []) if x["scene"] in pos]
     hb(0.1, f"montaje final: {len(segs)} escenas, {t_end / 60:.1f} min")
     work = rt.workdir("assembly", task["id"][-8:] + f"_{task.get('attempts', 0)}")
-    res = seg.assemble(segs, work / "master.mp4", work, W=W, H=H, fps=fps, music=music, sfx=sfx,
+    from ..media.locks import heavy_slot
+    rt.event("assembly_started", f"Montaje final: {len(segs)} escenas", agent="editor")
+    with heavy_slot(rt.ctx.settings.data_dir, on_wait=lambda: hb(None, "esperando turno de render")):
+      res = seg.assemble(segs, work / "master.mp4", work, W=W, H=H, fps=fps, music=music, sfx=sfx,
                        burn_subtitles=rt.settings.get("burn_subtitles", False), quality_crf=rt.settings.get("quality_crf", 17),
                        ffmpeg_bin=rt.ctx.settings.ffmpeg_bin, encoder=os.environ.get("DV_RENDER_ENCODER", "x264"))
     est = costs.estimate_render(res["duration"], rt.settings.get("resolution", "4k"), fps)
@@ -1038,6 +1115,7 @@ def delivery(rt: Runtime, task: dict, hb) -> dict:
     files["metadata"] = svc.register_file_asset(rt.ctx, rt.project_id, work / "metadata.json", f"{base}_metadata.json",
                                                 origin="render", kind="other")
     quality = quality_report(rt, scenes, rep)
+    rt.event("delivered", "Documental entregado", agent="delivery")
     if rt.providers.openai:
         from ..providers.openai_suite import frames_of
         fr = frames_of(master, "video", rt.workdir("qcframes"), n=6, ffmpeg_bin=rt.ctx.settings.ffmpeg_bin, duration=a["duration"])

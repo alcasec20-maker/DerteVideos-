@@ -2,14 +2,25 @@
 <html lang="es">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DerteVideos — Estudio de producción con IA</title>
-  <link rel="stylesheet" href="/static/styles.css">
-  <script src="/static/production.js" defer></script>
-  <script src="/static/app.js" defer></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#09090B">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="DerteVideos">
+  <meta name="description" content="DerteVideos — AI Cinema Studio. Una instrucción, una producción completa.">
+  <title>DerteVideos — AI Cinema Studio</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/static/styles.css?v=5">
+  <script src="/static/production.js?v=5" defer></script>
+  <script src="/static/app.js?v=5" defer></script>
 </head>
 <body>
-  <div id="app" class="boot">Cargando DerteVideos…</div>
+  <div id="app"><div class="boot"><div class="boot-mark"></div></div></div>
+  <div id="sheet-root"></div>
   <div id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

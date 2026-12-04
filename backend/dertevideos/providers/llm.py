@@ -59,12 +59,27 @@ class ClaudeLLM(LLM):
         self.heavy_model = heavy_model or os.environ.get("DV_CLAUDE_MODEL_HEAVY", "claude-opus-5-5")
         self.timeout = timeout
 
-    def structured(self, *, system, prompt, schema, tool, heavy=False, max_tokens=8000):
+    def structured(self, *, system, prompt, schema, tool, heavy=False, max_tokens=8000, images=None):
         model = self.heavy_model if heavy else self.model
+        content = prompt
+        if images:   # reference images (e.g. user artistic reference, sketches)
+            import base64
+            from io import BytesIO
+            from PIL import Image
+            content = []
+            for pth in images[:6]:
+                with Image.open(pth) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((1024, 1024))
+                    buf = BytesIO()
+                    im.save(buf, "JPEG", quality=85)
+                content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                            "data": base64.b64encode(buf.getvalue()).decode()}})
+            content.append({"type": "text", "text": prompt})
         body = {
             "model": model, "max_tokens": max_tokens,
             "system": system + f"\n\nDevuelve únicamente el objeto JSON «{tool}» conforme al esquema.",
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [{"role": "user", "content": content}],
             "output_config": {"format": {"type": "json_schema", "schema": strictify(schema)}},
         }
         last = None
