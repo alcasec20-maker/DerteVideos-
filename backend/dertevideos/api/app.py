@@ -188,7 +188,7 @@ def _session_response(ctx: svc.Context, uid: str, body: dict, status: int = 200)
     token = issue_token(ctx.settings.secret_key, uid, ctx.settings.jwt_ttl_seconds)
     r = JSONResponse({**body, "token": token}, status_code=status)
     r.set_cookie(COOKIE, token, max_age=ctx.settings.jwt_ttl_seconds, httponly=True, samesite="strict",
-                 secure=ctx.settings.env == "production", path="/")
+                 secure=ctx.settings.env in ("production", "staging"), path="/")
     return r
 
 

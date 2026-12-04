@@ -5,7 +5,7 @@ name: Deploy
 
 on:
   push:
-    branches: [main]
+    branches: [main, staging]       # staging: tests only (the staging server updates itself); main: production
     paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
     inputs:
@@ -65,7 +65,7 @@ jobs:
 
   deploy:
     needs: [test, image]
-    if: ${{ always() && (needs.test.result == 'success' || needs.test.result == 'skipped') && (needs.image.result == 'success' || needs.image.result == 'skipped') }}
+    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.test.result == 'success' || needs.test.result == 'skipped') && (needs.image.result == 'success' || needs.image.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180          # includes waiting for running renders to finish (drain)
     environment: production
