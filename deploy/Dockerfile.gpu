@@ -1,0 +1,16 @@
+# DerteVideos — GPU worker: NVENC encoding (FFmpeg 6.1, Ubuntu 24.04) and Blender 4.0 on CUDA hosts.
+FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-venv python3-pip ffmpeg blender fontconfig fonts-crimson fonts-inter fonts-dejavu-core ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+RUN python3 -m venv /venv
+ENV PATH=/venv/bin:$PATH
+COPY backend/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt numpy pillow scipy scikit-learn
+COPY backend/dertevideos ./dertevideos
+RUN useradd -m -u 1001 dv && mkdir -p /data && chown dv /data
+USER dv
+ENV DV_DATA_DIR=/data DV_ENV=production DV_BLENDER_BIN=/usr/bin/blender DV_RENDER_ENCODER=nvenc
+CMD ["python", "-m", "dertevideos.jobs.worker"]

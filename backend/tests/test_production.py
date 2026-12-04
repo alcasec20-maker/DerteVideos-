@@ -1,0 +1,237 @@
+"""End-to-end autonomous production with TEST-ONLY provider doubles.
+
+Only the external services (Claude, TTS, stock APIs, image generation) are
+replaced; orchestrator, agents, library, motion engine, renderer, QC and
+delivery all run for real."""
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from dertevideos.agents import orchestrator, runtime
+from dertevideos.agents.runtime import Providers
+from dertevideos.jobs.worker import process_one
+from dertevideos.providers.llm import LLM, LLMUsage
+from dertevideos.providers.media_sources import Candidate
+from dertevideos.providers.tts import TTSProvider, TTSResult
+
+SCENES = [
+    ("Roma, 476. El último emperador de Occidente entrega sus insignias sin batalla.", "warm_epic",
+     [{"visual_type": "title", "description": "Título", "camera": "static", "weight": 1, "title": {"title": "La caída de Roma", "subtitle": "476 d. C."}},
+      {"visual_type": "archive_image", "description": "Foro romano en ruinas", "search_query": "roman forum ruins", "camera": "push_in", "weight": 1,
+       "overlay_text": "Roma, 476 d. C.", "era": "Antigua Roma", "location": "Roma"}]),
+    ("Durante décadas, los pueblos germánicos cruzaron las fronteras del Imperio.", "cold_dramatic",
+     [{"visual_type": "map", "description": "Invasiones", "camera": "static", "weight": 1.2,
+       "map": {"view_start": [-12, 30, 45, 58], "view_end": [0, 36, 25, 50], "title": "Invasiones", "points": [{"name": "Roma", "lat": 41.9, "lon": 12.5, "at": 0.3}],
+               "routes": [{"path": [[48, 20], [45, 14], [41.9, 12.5]], "from": 0.2, "to": 0.9, "color": "crimson", "label": "Visigodos"}]}},
+      {"visual_type": "stock_video", "description": "Río Danubio al amanecer", "search_query": "danube river dawn", "camera": "pan_right", "weight": 1}]),
+    ("Nadie en Roma lo llamó el fin. Para ellos fue un martes cualquiera.", "archive_sepia",
+     [{"visual_type": "generated_image", "description": "Senado vacío al atardecer", "generation_prompt": "senado romano vacío al atardecer",
+       "camera": "pull_out", "weight": 1},
+      {"visual_type": "timeline", "description": "Cronología", "camera": "static", "weight": 1,
+       "timeline": {"title": "Cronología", "events": [{"year": "395", "label": "División"}, {"year": "410", "label": "Saqueo"}, {"year": "476", "label": "Fin"}]}}]),
+]
+
+
+class FakeLLM(LLM):
+    name = "anthropic"
+
+    def __init__(self):
+        self.calls = []
+
+    def structured(self, *, system, prompt, schema, tool, heavy=False, max_tokens=8000):
+        self.calls.append(tool)
+        u = LLMUsage("claude-opus-5-5" if heavy else "claude-sonnet-5-5", 1200, 600)
+        if tool == "production_spec":
+            return {"title": "La caída de Roma", "logline": "x", "duration_s": 30, "audience": "general",
+                    "style_bible": {"visual_style": "realista", "palette": "ocres", "default_grade": "warm_epic", "music_style": "orquestal",
+                                    "narrator_voice": "grave", "pace": "pausado", "characters": [], "settings": [], "avoid": []},
+                    "acts": [{"title": "Acto", "purpose": "p", "duration_s": 30}], "research_questions": ["caída del Imperio romano"],
+                    "search_terms": ["roman ruins"], "visual_strategy": "archivo y mapas", "risks": []}, u
+        if tool == "research_dossier":
+            return {"summary": "s", "facts": [{"id": "F1", "claim": "476", "date": "476", "people": [], "places": [], "source_ids": ["S99"],
+                                               "certainty": "documentado"}],
+                    "timeline": [{"year": "476", "label": "Fin"}], "places": [], "characters": []}, u
+        if tool == "documentary_script":
+            return {"title": "La caída de Roma", "sequences": [{"seq": 1, "title": "El final", "purpose": "p", "scenes": [
+                {"scene": i + 1, "narration": t, "visual_intent": "v", "emotion": "e", "delivery": {"pace": "medio", "intensity": 0.5},
+                 "fact_ids": []} for i, (t, _, _) in enumerate(SCENES)]}]}, u
+        if tool == "retention_review":
+            return {"hook_assessment": "ok", "edits": [{"scene": 3, "issue": "final", "kind": "ending",
+                                                        "new_narration": SCENES[2][0]}], "remove_scenes": []}, u
+        if tool == "storyboard":
+            return {"scenes": [{"scene": i + 1, "grade": g, "transition_out": "dissolve", "j_cut": i == 1,
+                                "music": {"mood": "epic", "intensity": 0.6}, "sfx": ["viento"], "shots": shots}
+                               for i, (_, g, shots) in enumerate(SCENES)]}, u
+        if tool == "qc_review":
+            return {"issues": []}, u
+        if tool == "youtube_metadata":
+            return {"title": "La caída de Roma", "description": "Documental.", "tags": ["roma"], "thumbnail_text": "476"}, u
+        raise AssertionError(tool)
+
+
+class FakeTTS(TTSProvider):
+    name, price_key = "elevenlabs", "elevenlabs_per_1k_chars"
+
+    def synthesize(self, text, out, *, voice=None, language="es-ES", style=None):
+        words = text.split()
+        dur = len(words) / 2.4
+        out = out.with_suffix(".wav")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"sine=f=220:d={dur:.2f}", str(out)], check=True)
+        step = dur / len(words)
+        return TTSResult(out, [{"w": w, "start": round(i * step, 3), "end": round((i + 0.85) * step, 3)} for i, w in enumerate(words)],
+                         "provider", len(text))
+
+
+class LocalSource:
+    def __init__(self, name, kinds, files):
+        self.name, self.kinds, self.files = name, kinds, files
+
+    def search(self, query, kind, limit=8):
+        return [Candidate(provider=self.name, provider_asset_id=f"{self.name}-{i}-{query[:10]}", kind=kind, title=query,
+                          description=f"{query} test", download_url=str(f), width=1920, height=1080, duration_s=6 if kind == "video" else None,
+                          license="cc0", commercial_ok=True, attribution=f"Autor {i} / {self.name}", requires_attribution=True)
+                for i, f in enumerate(self.files.get(kind, []))][:limit]
+
+    def download(self, c, dest, max_bytes=0):
+        shutil.copyfile(c.download_url, dest)
+        return dest
+
+
+class FakeImageGen:
+    name, price_key = "openai_image", "image_gen_each"
+
+    def generate(self, prompt, out, **kw):
+        Image.new("RGB", (1536, 1024), (120, 80, 40)).save(out)
+        return out
+
+
+@pytest.fixture()
+def fakes(media, tmp_path):
+    img = tmp_path / "forum.jpg"
+    Image.effect_mandelbrot((1920, 1080), (-2, -1.2, 1, 1.2), 60).convert("RGB").save(img)
+    llm = FakeLLM()
+    files = {"image": [img], "video": [media["broll"]]}
+    runtime.PROVIDER_FACTORY = lambda creds: Providers(
+        llm=llm, tts={"elevenlabs": FakeTTS()}, aligner=None,
+        sources=[LocalSource("wikimedia", ("image",), files), LocalSource("pexels", ("video", "image"), files)],
+        generators={"image": FakeImageGen()})
+    yield llm
+    runtime.PROVIDER_FACTORY = None
+
+
+def _drain(ctx, limit=200):
+    n = 0
+    while process_one(ctx, "w") and n < limit:
+        n += 1
+    return n
+
+
+def _user_project(ctx):
+    from dertevideos import services as svc
+    from dertevideos.db import new_id, now_iso
+    uid = new_id("usr_")
+    ctx.db.insert("users", {"id": uid, "email": f"{uid}@x.es", "password_hash": "!", "display_name": "", "role": "user",
+                            "created_at": now_iso(), "deleted_at": None})
+    return uid, svc.create_project(ctx, uid, "Docs")["id"]
+
+
+def test_autonomous_production_end_to_end(ctx, fakes):
+    uid, pid = _user_project(ctx)
+    prod = orchestrator.create_production(ctx, uid, pid, "Crea un documental de 30 segundos sobre la caída de Roma",
+                                          budget_usd=5, overrides={"resolution": "proxy"})
+    _drain(ctx)
+    ov = orchestrator.overview(ctx, prod)
+    failed = [(t["key"], t["error"]) for t in ov["tasks"] if t["status"] not in ("done", "skipped")]
+    assert ov["production"]["status"] == "completed", (ov["production"], failed, ov["blockers"])
+    assert len(ov["scenes"]) == 3 and ov["progress"] == 1.0
+    # every agent did work
+    agents = {a["agent"] for a in ov["agents"]}
+    assert {"director", "researcher", "scriptwriter", "retention", "cinematographer", "qc", "narrator", "assets",
+            "sound", "editor", "delivery"} <= agents
+    # final master
+    from dertevideos.media import probe
+    out = ctx.db.one("SELECT * FROM assets WHERE id=?", (ov["production"]["output_asset_id"],))
+    info = probe.probe(ctx.storage.local_path(out["storage_key"]))
+    assert (info.width, info.height) == (960, 540) and info.has_audio and 12 < info.duration_s < 30
+    d = ov["delivery"]
+    assert {"video", "srt", "vtt", "jpg", "metadata"} <= set(d["files"]) and "Capítulos" in d["metadata"]["description"]
+    assert "Créditos y licencias" in d["metadata"]["description"]
+    srt = ctx.db.one("SELECT storage_key FROM assets WHERE id=?", (d["files"]["srt"],))
+    assert "-->" in ctx.storage.local_path(srt["storage_key"]).read_text()
+    # honest quality report
+    q = ov["quality"]
+    assert q["shots"] == 6 and q["final_qc"]["lufs"] is not None
+    kinds = {n["kind"] for n in q["notes"]}
+    assert "downgrade" in kinds   # procedural music + schematic map are reported, not hidden
+    # costs per agent/provider/scene and tokens
+    c = ov["costs"]
+    assert c["spent_usd"] > 0 and c["tokens_in"] > 0 and "narrator" in c["by_agent"] and "1" in c["by_scene"]
+    # research source ids that don't exist were downgraded
+    lib = ctx.db.all("SELECT * FROM library_assets WHERE owner_id=?", (uid,))
+    assert {r["kind"] for r in lib} >= {"image", "video"}
+    assert ctx.db.one("SELECT COUNT(*) n FROM asset_licenses WHERE project_id=?", (pid,))["n"] >= 2
+
+    # second production reuses the library (generated image + stock) and records savings
+    prod2 = orchestrator.create_production(ctx, uid, pid, "Crea un documental de 30 segundos sobre la caída de Roma",
+                                           budget_usd=5, overrides={"resolution": "proxy"})
+    _drain(ctx)
+    ov2 = orchestrator.overview(ctx, prod2)
+    assert ov2["production"]["status"] == "completed"
+    assert ov2["costs"]["savings_usd"] > 0
+    reused = ctx.db.one("SELECT COUNT(*) n FROM library_usage WHERE production_id=? AND saved_usd>0", (prod2,))["n"]
+    assert reused >= 1
+
+
+def test_preflight_blocks_without_credentials(ctx):
+    runtime.PROVIDER_FACTORY = lambda creds: Providers(llm=None, tts={}, aligner=None, sources=[], generators={})
+    try:
+        uid, pid = _user_project(ctx)
+        prod = orchestrator.create_production(ctx, uid, pid, "Documental de 15 minutos sobre Augusto")
+        ov = orchestrator.overview(ctx, prod)
+        assert ov["production"]["status"] == "needs_input"
+        assert {b["provider"] for b in ov["blockers"]} == {"anthropic", "elevenlabs"}
+        assert ctx.db.one("SELECT COUNT(*) n FROM jobs")["n"] == 0
+    finally:
+        runtime.PROVIDER_FACTORY = None
+
+
+def test_budget_blocker_and_resume(ctx, fakes):
+    uid, pid = _user_project(ctx)
+    prod = orchestrator.create_production(ctx, uid, pid, "Documental de 30 segundos sobre Roma", budget_usd=0.0001,
+                                          overrides={"resolution": "proxy"})
+    assert orchestrator.overview(ctx, prod)["production"]["status"] == "needs_input"
+    ctx.db.execute("UPDATE productions SET budget_usd=5 WHERE id=?", (prod,))
+    assert orchestrator.resume(ctx, prod) == []
+    _drain(ctx)
+    assert orchestrator.overview(ctx, prod)["production"]["status"] == "completed"
+
+
+def test_library_search_and_dedupe(ctx, media, tmp_path):
+    from dertevideos import library
+    uid, pid = _user_project(ctx)
+    img = tmp_path / "a.png"
+    Image.effect_mandelbrot((800, 600), (-2, -1.2, 1, 1.2), 40).convert("RGB").save(img)
+    a, created = library.add_to_library(ctx, uid, img, kind="image", provider="wikimedia", license="cc0",
+                                        tags="ruinas romanas foro", era="Antigua Roma", location="Roma")
+    assert created
+    b, created2 = library.add_to_library(ctx, uid, img, kind="image", provider="wikimedia", license="cc0")
+    assert b == a and not created2
+    other = tmp_path / "b.png"
+    Image.new("RGB", (800, 600), (10, 200, 30)).save(other)
+    library.add_to_library(ctx, uid, other, kind="image", provider="x", license="cc0", tags="selva tropical",
+                           project_scope=["otro_proyecto"])
+    hits = library.search(ctx, uid, "roman forum ruins Roma", kinds=["image"], project_id=pid)
+    assert hits and hits[0]["id"] == a
+    assert all(h["tags"] != "selva tropical" for h in library.search(ctx, uid, "selva", kinds=["image"], project_id=pid))
+
+
+def test_license_normalisation():
+    from dertevideos.providers.media_sources import normalise_license
+    assert normalise_license("CC BY-SA 4.0")[:2] == ("cc-by-sa-4.0", True)
+    assert normalise_license("CC BY-NC 2.0")[1] is False
+    assert normalise_license("CC BY-ND 4.0")[1] is False
+    assert normalise_license("Public domain")[:2] == ("pd", True)
+    assert normalise_license("", "https://creativecommons.org/publicdomain/zero/1.0/")[0] == "cc0"
