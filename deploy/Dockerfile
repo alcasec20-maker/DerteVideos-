@@ -1,9 +1,12 @@
 # DerteVideos — CPU image (API + workers). FFmpeg 5.1 (libx264/libass), Blender 3.4, fonts.
 FROM python:3.12-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+# Required packages must exist (build fails otherwise); decorative fonts are best-effort because their
+# Debian package names vary between releases (fonts-crimson does not exist in bookworm).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg blender fontconfig fonts-crimson fonts-inter fonts-dejavu-core curl ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+      ffmpeg blender fontconfig fonts-dejavu-core fonts-liberation2 curl ca-certificates \
+    && for f in fonts-inter fonts-cardo fonts-crimson; do apt-get install -y --no-install-recommends "$f" || echo "opcional: $f no disponible"; done \
+    && rm -rf /var/lib/apt/lists/* && blender --version | head -1
 WORKDIR /app
 COPY backend/requirements.txt .
 RUN pip install -r requirements.txt numpy pillow scipy scikit-learn
