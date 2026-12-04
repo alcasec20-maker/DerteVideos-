@@ -61,7 +61,7 @@ jobs:
       - name: Blender render test inside the image
         run: |
           docker run --rm -e DV_DATA_DIR=/tmp/dvdata -v "$PWD/backend/tests:/app/tests:ro" -w /app dertevideos:ci \
-            python -m pytest -q -p no:cacheprovider tests/test_credentials_director_blender.py -k "blender"
+            python -m pytest -q -p no:cacheprovider tests/test_credentials_director_blender.py -k "test_blender"
 
   deploy:
     needs: [test, image]
