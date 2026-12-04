@@ -1,0 +1,34 @@
+name: DerteVideos SSH
+description: Runs one whitelisted command on the DigitalOcean server through the restricted deploy key.
+inputs:
+  command: { description: "Orden permitida por la puerta SSH", required: true }
+  host: { required: true }
+  user: { required: true }
+  key_b64: { required: true }
+  known_hosts: { required: true }
+  skip_if_unconfigured: { description: "Avisar y no fallar si faltan los secretos", default: "false" }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        KEY_B64: ${{ inputs.key_b64 }}
+        KNOWN: ${{ inputs.known_hosts }}
+        HOST: ${{ inputs.host }}
+        USER_: ${{ inputs.user }}
+        CMD: ${{ inputs.command }}
+        SKIP: ${{ inputs.skip_if_unconfigured }}
+      run: |
+        if [ -z "$KEY_B64" ] || [ -z "$KNOWN" ] || [ -z "$HOST" ] || [ -z "$USER_" ]; then
+          if [ "$SKIP" = "true" ]; then echo "::warning::Servidor sin configurar: crea los secretos DEPLOY_HOST, DEPLOY_USER, DEPLOY_KNOWN_HOSTS y DEPLOY_SSH_KEY_B64 (los imprime deploy/install.sh). Se omite."; exit 0; fi
+          echo "::error::Faltan secretos: DEPLOY_HOST, DEPLOY_USER, DEPLOY_KNOWN_HOSTS y DEPLOY_SSH_KEY_B64 (los imprime deploy/install.sh)"; exit 1
+        fi
+        install -d -m 700 ~/.ssh
+        echo "$KEY_B64" | base64 -d > ~/.ssh/dv_key && chmod 600 ~/.ssh/dv_key
+        echo "$KNOWN" > ~/.ssh/known_hosts
+        set +e
+        ssh -i ~/.ssh/dv_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=20 -o ConnectTimeout=20 "$USER_@$HOST" "$CMD"
+        rc=$?
+        rm -f ~/.ssh/dv_key
+        exit $rc

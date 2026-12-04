@@ -113,7 +113,8 @@ fi
 
 CHANGED="$(git diff --name-only "$OLD" "$NEW" || true)"
 NEED_BUILD=0; CADDY_CHANGED=0
-if [ $FULL_FIRST = 1 ] || [ "$FORCE" = "--force" ]; then NEED_BUILD=1; fi
+# any new commit is rebuilt (layer cache keeps it fast) so the image always carries its BUILD_SHA for /healthz
+if [ $FULL_FIRST = 1 ] || [ "$FORCE" = "--force" ] || [ "$OLD" != "$NEW" ]; then NEED_BUILD=1; fi
 grep -Eq '^(backend/|Dockerfile|docker-compose|deploy/Dockerfile|deploy/docker-compose)' <<<"$CHANGED" && NEED_BUILD=1
 grep -Eq '(^|/)Caddyfile$' <<<"$CHANGED" && CADDY_CHANGED=1
 log "Archivos cambiados: $(wc -l <<<"$CHANGED" | tr -d ' ') · reconstruir: $([ $NEED_BUILD = 1 ] && echo sí || echo no) · Caddyfile: $([ $CADDY_CHANGED = 1 ] && echo cambia || echo igual)"
@@ -243,6 +244,7 @@ done
 docker image prune -f >/dev/null 2>&1 || true   # only dangling layers; :dv-rollback tags are kept
 PHASE=done
 git rev-parse HEAD > "$STATE/deployed"
+echo "$NEW" >> "$STATE/history"
 rm -f "$STATE/first-deploy-pending"
 log "Trabajos en ejecución tras el arranque: $(active_jobs)"
 echo

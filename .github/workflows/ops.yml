@@ -1,0 +1,45 @@
+# Operations from the GitHub app: logs, diagnostics, real verification, status and rollback — no SSH by hand.
+name: Operaciones
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Acción"
+        type: choice
+        options: [status, verify, diag, logs, rollback]
+        default: status
+      target:
+        description: "Entorno"
+        type: choice
+        options: [staging, production]
+        default: staging
+      service:
+        description: "Servicio (solo logs)"
+        type: choice
+        options: [api, worker, caddy]
+        default: api
+      lines:
+        description: "Líneas (solo logs)"
+        default: "200"
+permissions: { contents: read }
+concurrency: { group: "ops-${{ inputs.target }}", cancel-in-progress: false }
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preparar orden
+        id: c
+        env: { A: "${{ inputs.action }}", T: "${{ inputs.target }}", S: "${{ inputs.service }}", L: "${{ inputs.lines }}" }
+        run: |
+          [[ "$L" =~ ^[0-9]{1,4}$ ]] || L=200
+          if [ "$A" = logs ]; then echo "cmd=logs $T $S $L" >> "$GITHUB_OUTPUT"; else echo "cmd=$A $T" >> "$GITHUB_OUTPUT"; fi
+      - name: ${{ inputs.action }} · ${{ inputs.target }}
+        uses: ./.github/actions/ssh
+        with:
+          command: ${{ steps.c.outputs.cmd }}
+          host: ${{ secrets.DEPLOY_HOST }}
+          user: ${{ secrets.DEPLOY_USER }}
+          key_b64: ${{ secrets.DEPLOY_SSH_KEY_B64 }}
+          known_hosts: ${{ secrets.DEPLOY_KNOWN_HOSTS }}

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Installed by setup-server.sh as /usr/local/sbin/dertevideos-deploy (root-owned, run via sudo).
-#   dertevideos-deploy deploy <sha> [--force]   fetch, verify the commit is on origin/main, deploy it
-#   dertevideos-deploy status                    current commit and last deploy log
-# The deploy runs detached (setsid) so a dropped SSH/GitHub connection never leaves it half-done;
-# this process only streams its log and returns its exit code. A lock prevents concurrent deploys.
+# Installed by install.sh as /usr/local/sbin/dertevideos-deploy (root-owned, reached only via the SSH gate + sudo).
+#   deploy <sha> [--force]           production deploy (drain, DB backup, health checks, automatic rollback, verify)
+#   staging <sha>                    staging deploy (isolated stack, health check, automatic rollback, verify)
+#   rollback production|staging      redeploy the previous successful version
+#   status production|staging        deployed commit, containers, last deploy log
+#   logs production|staging <svc> <lines>   container logs (secrets redacted)
+#   verify production|staging        real provider/service verification (python -m dertevideos.verify)
+#   diag production|staging          cross-container diagnostics (keys, DB, env presence) + disk/memory
+# Deploys run detached (setsid) so a dropped connection never leaves them half-done; one at a time (flock).
 set -Eeuo pipefail
 CONF=/etc/dertevideos/deploy.conf
 STATE=/var/lib/dertevideos-deploy
@@ -11,71 +15,83 @@ LOG_DIR=/var/log/dertevideos-deploy
 . "$CONF"
 BRANCH="${BRANCH:-main}"
 mkdir -p "$STATE" "$LOG_DIR"
-cd "$APP_DIR"
+redact() { sed -E 's/((sk|rk|pk)[-_][A-Za-z0-9]{3})[A-Za-z0-9_-]{12,}/\1…/g; s/(Bearer |x-api-key: ?|xi-api-key: ?)[A-Za-z0-9._-]{8,}/\1…/Ig'; }
 
-case "${1:-}" in
-  auto)
-    # Pull-based continuous deployment (systemd timer): deploy origin/main once GitHub CI passed for it.
-    exec 9>/run/lock/dertevideos-deploy.lock
-    flock -n 9 || exit 0                                   # a deploy is already running
-    git fetch --quiet origin "$BRANCH"
-    SHA="$(git rev-parse "origin/$BRANCH")"
-    [ "$SHA" = "$(cat "$STATE/deployed" 2>/dev/null)" ] && [ ! -f "$STATE/first-deploy-pending" ] && exit 0
-    [ "$SHA" = "$(cat "$STATE/auto-skipped" 2>/dev/null)" ] && exit 0
-    REPO_PATH="$(git remote get-url origin | sed -E 's#(https://github.com/|git@github.com:)##; s#\.git$##')"
-    CI="$(curl -fsS -m 20 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO_PATH/commits/$SHA/check-runs?per_page=50" \
-          | python3 -c 'import json,sys
-runs=json.load(sys.stdin).get("check_runs",[])
-st=[]
-for name in ("test","image"):
-    rs=[r for r in runs if r["name"]==name]
-    if any(r.get("conclusion")=="success" for r in rs): st.append("success")
-    elif not rs or any(r["status"]!="completed" for r in rs): st.append("pending")
-    elif all(r.get("conclusion")=="skipped" for r in rs): st.append("pending")
-    else: st.append("failure")
-print("failure" if "failure" in st else "pending" if "pending" in st else "success")' 2>/dev/null || echo pending)"
-    case "$CI" in
-      pending) exit 0 ;;
-      failure) echo "$SHA" > "$STATE/auto-skipped"; logger -t dertevideos-deploy "CI falló para $SHA: no se despliega"; exit 0 ;;
-    esac
-    flock -u 9; exec 9>&-
-    exec "$0" deploy "$SHA" ;;
+prod_compose() { local a=(); for f in $COMPOSE_FILES; do a+=(-f "$f"); done; (cd "$APP_DIR" && docker compose -p "$PROJECT" "${a[@]}" "$@"); }
+stg_compose() { . /etc/dertevideos/staging.conf; export PROD_NETWORK; (cd "$STAGING_DIR" && docker compose -f deploy/docker-compose.staging.yml "$@"); }
+target_ok() { [[ "$1" == "production" || "$1" == "staging" ]] || { echo "destino inválido (production|staging)"; exit 2; }; }
+tc() { if [ "$1" = production ]; then shift; prod_compose "$@"; else shift; stg_compose "$@"; fi; }
+
+run_detached() {   # $1 script path, rest args; streams log, returns script exit code
+  local script="$1"; shift
+  local LOG="$LOG_DIR/$(date -u +%Y%m%dT%H%M%S)-$(basename "$script" .sh).log" RC="$STATE/rc-$$"
+  rm -f "$RC"
+  setsid bash -c 'bash "$1" "${@:4}" 2>&1 </dev/null | sed -uE "s/((sk|rk|pk)[-_][A-Za-z0-9]{3})[A-Za-z0-9_-]{12,}/\1…/g" >"$2"; echo "${PIPESTATUS[0]}" >"$3"' _ "$script" "$LOG" "$RC" "$@" &
+  local PID=$!
+  echo "Log: $LOG"
+  sleep 1
+  tail -n +1 --pid="$PID" -F "$LOG" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+  for _ in $(seq 1 15); do [ -s "$RC" ] && break; sleep 1; done
+  local code; code="$(cat "$RC" 2>/dev/null || echo 1)"; rm -f "$RC"
+  ls -1t "$LOG_DIR"/*.log 2>/dev/null | tail -n +41 | xargs -r rm -f
+  return "$code"
+}
+
+lock() { exec 9>/run/lock/dertevideos-deploy.lock; flock -n 9 || { echo "Hay otro despliegue en curso; esperando…"; flock -w 14400 9; }; }
+
+fetch_verify() {   # $1 sha; must belong to main or staging on GitHub
+  git -C "$APP_DIR" fetch -q origin
+  git -C "$APP_DIR" merge-base --is-ancestor "$1" "origin/$BRANCH" 2>/dev/null \
+    || git -C "$APP_DIR" merge-base --is-ancestor "$1" origin/staging 2>/dev/null \
+    || { echo "El commit $1 no está en origin/$BRANCH ni en origin/staging; rechazado"; exit 4; }
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  deploy)
+    SHA="${1:-}"; FORCE="${2:-}"
+    [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "SHA inválido"; exit 2; }
+    lock; fetch_verify "$SHA"
+    RUN="$STATE/run-prod-${SHA:0:12}.sh"; git -C "$APP_DIR" show "$SHA:deploy/ci/server-deploy.sh" > "$RUN"; chmod 700 "$RUN"
+    code=0; run_detached "$RUN" "$SHA" $FORCE || code=$?; rm -f "$RUN"; exit $code ;;
+  staging)
+    SHA="${1:-}"
+    [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "SHA inválido"; exit 2; }
+    [ -f /etc/dertevideos/staging.conf ] || { echo "Staging no instalado (ejecuta install.sh)"; exit 3; }
+    lock; fetch_verify "$SHA"
+    RUN="$STATE/run-stg-${SHA:0:12}.sh"; git -C "$APP_DIR" show "$SHA:deploy/ci/staging-deploy.sh" > "$RUN"; chmod 700 "$RUN"
+    code=0; run_detached "$RUN" "$SHA" || code=$?; rm -f "$RUN"; exit $code ;;
+  rollback)
+    target_ok "${1:-}"
+    H="$STATE/$([ "$1" = production ] && echo history || echo staging-history)"
+    PREV="$(tac "$H" 2>/dev/null | awk '!seen[$0]++' | sed -n 2p)"
+    [ -n "$PREV" ] || { echo "No hay una versión anterior registrada para $1"; exit 3; }
+    echo "Rollback de $1 a ${PREV:0:9}"
+    if [ "$1" = production ]; then exec "$0" deploy "$PREV" --force; else exec "$0" staging "$PREV"; fi ;;
   status)
-    echo "Commit desplegado: $(cat "$STATE/deployed" 2>/dev/null || git rev-parse HEAD)"
-    last="$(ls -1t "$LOG_DIR"/*.log 2>/dev/null | head -1 || true)"
-    [ -n "$last" ] && { echo "Último log: $last"; tail -n 25 "$last"; }
-    exit 0 ;;
-  deploy) ;;
-  *) echo "uso: dertevideos-deploy deploy <sha> [--force] | status"; exit 2 ;;
+    target_ok "${1:-}"
+    if [ "$1" = production ]; then echo "Commit: $(cat "$STATE/deployed" 2>/dev/null || git -C "$APP_DIR" rev-parse HEAD)"
+    else . /etc/dertevideos/staging.conf; echo "Commit: $(cat "$STAGING_DIR/backend/dertevideos/BUILD_SHA" 2>/dev/null)"; echo "URL: https://$STAGING_HOST"; fi
+    tc "$1" ps 2>&1 | redact
+    pat="$([ "$1" = production ] && echo 'run-prod' || echo 'run-stg')"
+    last="$(ls -1t "$LOG_DIR"/*.log 2>/dev/null | grep "$pat" | head -1 || true)"
+    [ -n "$last" ] && { echo; echo "Último despliegue: $last"; tail -n 30 "$last"; }; exit 0 ;;
+  logs)
+    target_ok "${1:-}"; SVC="${2:-api}"; N="${3:-200}"
+    [[ "$SVC" =~ ^(api|worker|caddy|worker-gpu)$ ]] || { echo "servicio inválido"; exit 2; }
+    [[ "$N" =~ ^[0-9]{1,4}$ ]] || N=200
+    [ "$1" = staging ] && [ "$SVC" = caddy ] && { echo "Caddy es compartido: usa production"; exit 2; }
+    tc "$1" logs --no-color --tail "$N" "$SVC" 2>&1 | redact ;;
+  verify)
+    target_ok "${1:-}"
+    tc "$1" exec -T api python -m dertevideos.verify 2>&1 | redact || true
+    for w in $(tc "$1" ps --services 2>/dev/null | grep -E '^worker' || true); do
+      echo "--- $w (lo que ve este contenedor)"; tc "$1" exec -T "$w" python -m dertevideos.verify --process-only 2>&1 | redact || true
+    done ;;
+  diag)
+    target_ok "${1:-}"
+    tc "$1" exec -T api python -c "import json; from dertevideos.services import build_context; from dertevideos import diagnostics as d; print(json.dumps(d.overview(build_context()), indent=1, default=str))" 2>&1 | redact || true
+    echo; df -h / | tail -1; free -m | sed -n 2p; docker system df 2>/dev/null | head -5 ;;
+  *) echo "uso: deploy <sha> [--force] | staging <sha> | rollback|status|verify|diag production|staging | logs production|staging <svc> <n>"; exit 2 ;;
 esac
-
-SHA="${2:-}"; FORCE="${3:-}"
-[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "SHA inválido"; exit 2; }
-[[ -z "$FORCE" || "$FORCE" == "--force" ]] || { echo "opción inválida"; exit 2; }
-
-exec 9>/run/lock/dertevideos-deploy.lock
-if ! flock -n 9; then
-  echo "Hay otro despliegue en curso; esperando a que termine…"
-  flock -w 14400 9 || { echo "Tiempo de espera agotado"; exit 3; }
-fi
-
-git fetch --quiet origin "$BRANCH"
-git merge-base --is-ancestor "$SHA" "origin/$BRANCH" || { echo "El commit $SHA no está en origin/$BRANCH; rechazado"; exit 4; }
-
-# Run the deploy script exactly as it exists in the commit being deployed.
-RUN="$STATE/run-${SHA:0:12}.sh"
-git show "$SHA:deploy/ci/server-deploy.sh" > "$RUN"
-chmod 700 "$RUN"
-LOG="$LOG_DIR/$(date -u +%Y%m%dT%H%M%S)-${SHA:0:9}.log"
-RC="$STATE/rc-$$"
-rm -f "$RC"
-# fd 9 (the lock) is inherited by the detached child: the lock is held until the deploy really ends.
-setsid bash -c '"$1" "$2" "$3" >"$4" 2>&1 </dev/null; echo $? >"$5"' _ "$RUN" "$SHA" "$FORCE" "$LOG" "$RC" &
-PID=$!
-echo "Log del despliegue: $LOG"
-tail -n +1 --pid="$PID" -F "$LOG" 2>/dev/null || true
-wait "$PID" 2>/dev/null || true
-for _ in $(seq 1 10); do [ -s "$RC" ] && break; sleep 1; done
-code="$(cat "$RC" 2>/dev/null || echo 1)"; rm -f "$RC" "$RUN"
-ls -1t "$LOG_DIR"/*.log | tail -n +31 | xargs -r rm -f   # keep the last 30 logs
-exit "$code"

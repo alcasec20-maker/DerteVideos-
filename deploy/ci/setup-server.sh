@@ -125,29 +125,11 @@ chown root:root /usr/local/sbin/dertevideos-deploy /usr/local/bin/dertevideos-de
 chmod 755 /usr/local/sbin/dertevideos-deploy /usr/local/bin/dertevideos-deploy-gate
 ok "dertevideos-deploy (root) y dertevideos-deploy-gate"
 
-say "Despliegue automático desde el servidor (no necesita secretos en GitHub)"
-cat > /etc/systemd/system/dertevideos-autodeploy.service <<'UNIT'
-[Unit]
-Description=DerteVideos: despliega origin/main cuando la CI de GitHub ha pasado
-After=docker.service network-online.target
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/dertevideos-deploy auto
-TimeoutStartSec=4h
-UNIT
-cat > /etc/systemd/system/dertevideos-autodeploy.timer <<'UNIT'
-[Unit]
-Description=DerteVideos: comprobar nuevas versiones cada 2 minutos
-[Timer]
-OnBootSec=3min
-OnUnitActiveSec=2min
-Persistent=true
-[Install]
-WantedBy=timers.target
-UNIT
-systemctl daemon-reload
-systemctl enable --now dertevideos-autodeploy.timer >/dev/null
-ok "Temporizador activo: cada push a main que pase la CI se despliega solo (logs: /var/log/dertevideos-deploy/)"
+say "Producción solo con tu aprobación"
+for t in dertevideos-autodeploy.timer dertevideos-staging.timer; do
+  systemctl disable --now "$t" >/dev/null 2>&1 && ok "Desactivado temporizador antiguo $t" || true
+done
+ok "Producción se despliega únicamente desde GitHub → Actions → «Aprobar producción»"
 
 say "Usuario de despliegue dvdeploy"
 id dvdeploy >/dev/null 2>&1 || useradd -m -s /bin/bash -c "DerteVideos CI deploy" dvdeploy

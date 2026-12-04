@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # DerteVideos — one-time setup of an ISOLATED staging environment on the production VM. Run as root:
-#   curl -fsSL https://raw.githubusercontent.com/alcasec20-maker/dertevideos-/staging/deploy/staging/setup-staging.sh -o /root/dv-staging.sh
+#   curl -fsSL https://raw.githubusercontent.com/alcasec20-maker/dertevideos-/main/deploy/staging/setup-staging.sh -o /root/dv-staging.sh
 #   bash /root/dv-staging.sh
 #
 # Result: https://dv-staging.<ip>.sslip.io (HTTPS, protected with a user/password), running the `staging`
-# branch, updated automatically ~2 min after every push to that branch.
+# code, updated by GitHub Actions after every push to main.
 # Isolation: own folder (/opt/dertevideos-staging), own database & files (volume dertevideos-staging_stagingdata),
 # own session/encryption keys, own .env.staging. Production .env is only READ (provider keys copied).
 # Production containers are not restarted; Caddy is reloaded gracefully (certificates kept).
@@ -30,10 +30,10 @@ ok "Caddy: $CADDY · red: $PROD_NET · Caddyfile: $CADDYFILE"
 ok "Producción .env (solo lectura): $PROD_ENV"
 ok "Dirección de pruebas: https://$HOST"
 
-say "Código de la rama staging"
+say "Código (rama main)"
 command -v git >/dev/null || apt-get install -y -qq git
-if [ -d "$DIR/.git" ]; then git -C "$DIR" fetch -q origin staging && git -C "$DIR" reset -q --hard origin/staging
-else git clone -q -b staging "$REPO_URL" "$DIR"; fi
+if [ -d "$DIR/.git" ]; then git -C "$DIR" fetch -q origin && git -C "$DIR" reset -q --hard origin/main
+else git clone -q -b main "$REPO_URL" "$DIR"; fi
 ok "$(git -C "$DIR" log --oneline -1)"
 
 say "Configuración aislada (.env.staging)"
@@ -102,37 +102,17 @@ if [ -d /etc/dertevideos ] && [ -f /etc/dertevideos/deploy.conf ]; then
 fi
 
 say "Construyendo y arrancando el entorno de pruebas"
-cd "$DIR"
-git rev-parse HEAD > backend/dertevideos/BUILD_SHA
-export PROD_NETWORK="$PROD_NET"
-nice -n 15 docker compose -f deploy/docker-compose.staging.yml build
-docker compose -f deploy/docker-compose.staging.yml up -d
+printf 'STAGING_DIR=%s\nPROD_NETWORK=%s\nSTAGING_HOST=%s\n' "$DIR" "$PROD_NET" "$HOST" > /etc/dertevideos/staging.conf
+systemctl disable --now dertevideos-staging.timer >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/dertevideos-staging.{service,timer} /usr/local/sbin/dertevideos-staging-update; systemctl daemon-reload
+if [ -x /usr/local/sbin/dertevideos-deploy ]; then
+  /usr/local/sbin/dertevideos-deploy staging "$(git -C "$DIR" rev-parse HEAD)" || echo "  ⚠ El primer despliegue de staging falló; GitHub lo reintentará en el próximo push"
+else
+  cd "$DIR"; git rev-parse HEAD > backend/dertevideos/BUILD_SHA; export PROD_NETWORK="$PROD_NET"
+  nice -n 15 docker compose -f deploy/docker-compose.staging.yml build && docker compose -f deploy/docker-compose.staging.yml up -d
+fi
 docker exec "$CADDY" caddy reload --config /etc/caddy/Caddyfile
-ok "Caddy recargado"
-
-say "Actualización automática desde la rama staging"
-install -m 755 "$DIR/deploy/staging/update-staging.sh" /usr/local/sbin/dertevideos-staging-update
-echo "PROD_NETWORK=$PROD_NET" > /etc/dertevideos/staging.conf
-cat > /etc/systemd/system/dertevideos-staging.service <<'UNIT'
-[Unit]
-Description=DerteVideos staging: actualizar desde la rama staging
-After=docker.service
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/dertevideos-staging-update
-TimeoutStartSec=1h
-UNIT
-cat > /etc/systemd/system/dertevideos-staging.timer <<'UNIT'
-[Unit]
-Description=DerteVideos staging: comprobar cambios cada 2 minutos
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=2min
-[Install]
-WantedBy=timers.target
-UNIT
-systemctl daemon-reload && systemctl enable --now dertevideos-staging.timer >/dev/null
-ok "Temporizador activo"
+ok "Caddy recargado (sin reiniciar)"
 
 say "Comprobando"
 for i in $(seq 1 30); do
@@ -140,7 +120,6 @@ for i in $(seq 1 30); do
   [ "$code" = 200 ] && break; sleep 4
 done
 [ "$code" = 200 ] && ok "https://$HOST responde" || echo "  ⚠ Aún no responde (el certificado puede tardar 1–2 min): curl -u $user:… https://$HOST/healthz"
-docker compose -f deploy/docker-compose.staging.yml exec -T api python -m dertevideos.verify --offline | head -40 || true
 
 cat <<EOF
 
@@ -150,6 +129,6 @@ cat <<EOF
    Usuario:    $user
    Contraseña: $password
  Después: crea una cuenta nueva en la app (la base de datos es independiente).
- Se actualiza solo con cada cambio en la rama staging (~2 min).
+ Se actualiza solo con cada push a main (GitHub Actions).
 ════════════════════════════════════════════════════════════════
 EOF

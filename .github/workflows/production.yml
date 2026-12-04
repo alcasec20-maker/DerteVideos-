@@ -1,0 +1,55 @@
+# Production deploy — ONLY when you run it (your approval). Deploys a commit that already passed CI and staging.
+name: Aprobar producción
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit a publicar (vacío = el último desplegado con éxito en staging)"
+        required: false
+        default: ""
+      force:
+        description: "Forzar reconstrucción completa"
+        type: boolean
+        default: false
+concurrency: { group: production-deploy, cancel-in-progress: false }
+permissions: { contents: read, actions: read }
+jobs:
+  production:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180          # includes waiting for running renders to finish (drain)
+    environment: { name: production, url: "https://videos.derteapp.com" }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Elegir commit aprobado (debe haber pasado CI y staging)
+        id: pick
+        env: { GH_TOKEN: "${{ github.token }}", INPUT_SHA: "${{ inputs.sha }}" }
+        run: |
+          runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci-staging.yml/runs?branch=main&status=success&per_page=30" -q '.workflow_runs[].head_sha')"
+          if [ -n "$INPUT_SHA" ]; then
+            sha="$(git rev-parse "$INPUT_SHA")"
+            echo "$runs" | grep -qx "$sha" || { echo "::error::El commit $sha no tiene «CI y staging» completado con éxito"; exit 1; }
+          else
+            sha="$(echo "$runs" | head -1)"
+            [ -n "$sha" ] || { echo "::error::No hay ningún commit desplegado con éxito en staging"; exit 1; }
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Publicando $sha"
+      - name: Desplegar en producción (drenado, copia de BD, salud, rollback automático, verificación)
+        uses: ./.github/actions/ssh
+        with:
+          command: deploy ${{ steps.pick.outputs.sha }}${{ inputs.force && ' --force' || '' }}
+          host: ${{ secrets.DEPLOY_HOST }}
+          user: ${{ secrets.DEPLOY_USER }}
+          key_b64: ${{ secrets.DEPLOY_SSH_KEY_B64 }}
+          known_hosts: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      - name: Comprobar desde Internet que producción ejecuta ese commit
+        env: { SHA: "${{ steps.pick.outputs.sha }}" }
+        run: |
+          v=""
+          for i in $(seq 1 10); do
+            v="$(curl -fsS -m 15 https://videos.derteapp.com/healthz | python3 -c 'import json,sys;print(json.load(sys.stdin).get("version",""))' || true)"
+            if [ "$v" = "${SHA::12}" ]; then echo "✓ producción ejecuta ${SHA::12}"; echo "### Producción: \`${SHA::12}\` ✓" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+            sleep 6
+          done
+          echo "::error::/healthz informa versión '$v' en lugar de ${SHA::12}"; exit 1
