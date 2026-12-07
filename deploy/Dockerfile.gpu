@@ -11,7 +11,9 @@ ENV PATH=/venv/bin:$PATH
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt numpy pillow scipy scikit-learn
 COPY backend/dertevideos ./dertevideos
-RUN useradd -m -u 1001 dv && mkdir -p /data && chown dv /data
+# Files may arrive with the host umask (e.g. BUILD_SHA 0600 written by root): make the code readable by the
+# unprivileged user, never writable.
+RUN chmod -R u=rwX,go=rX /app/dertevideos && useradd -m -u 1001 dv && mkdir -p /data && chown dv /data
 USER dv
 ENV DV_DATA_DIR=/data DV_ENV=production DV_BLENDER_BIN=/usr/bin/blender DV_RENDER_ENCODER=nvenc
 CMD ["python", "-m", "dertevideos.jobs.worker"]

@@ -136,7 +136,7 @@ for s in "${APP_SERVICES[@]}"; do
   fi
 done
 
-echo "$NEW" > backend/dertevideos/BUILD_SHA        # /healthz reports the deployed commit
+echo "$NEW" > backend/dertevideos/BUILD_SHA; chmod 644 backend/dertevideos/BUILD_SHA        # /healthz reports the deployed commit
 step "Construyendo imágenes (la versión actual sigue atendiendo)"
 if ! nice -n 10 docker compose -p "$PROJECT" "${CF[@]}" build --pull "${APP_SERVICES[@]}"; then
   restore_checkout

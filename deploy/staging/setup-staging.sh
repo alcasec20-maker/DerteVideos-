@@ -108,7 +108,7 @@ rm -f /etc/systemd/system/dertevideos-staging.{service,timer} /usr/local/sbin/de
 if [ -x /usr/local/sbin/dertevideos-deploy ]; then
   /usr/local/sbin/dertevideos-deploy staging "$(git -C "$DIR" rev-parse HEAD)" || echo "  ⚠ El primer despliegue de staging falló; GitHub lo reintentará en el próximo push"
 else
-  cd "$DIR"; git rev-parse HEAD > backend/dertevideos/BUILD_SHA; export PROD_NETWORK="$PROD_NET"
+  cd "$DIR"; git rev-parse HEAD > backend/dertevideos/BUILD_SHA; chmod 644 backend/dertevideos/BUILD_SHA; export PROD_NETWORK="$PROD_NET"
   nice -n 15 docker compose -f deploy/docker-compose.staging.yml build && docker compose -f deploy/docker-compose.staging.yml up -d
 fi
 docker exec "$CADDY" caddy reload --config /etc/caddy/Caddyfile

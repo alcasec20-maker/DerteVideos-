@@ -23,9 +23,9 @@ for s in api worker; do
 done
 log "Staging ${OLD:0:9} → ${NEW:0:9}"
 git reset -q --hard "$NEW"
-echo "$NEW" > backend/dertevideos/BUILD_SHA
+echo "$NEW" > backend/dertevideos/BUILD_SHA; chmod 644 backend/dertevideos/BUILD_SHA
 if ! nice -n 15 "${C[@]}" build; then
-  git reset -q --hard "$OLD"; echo "$OLD" > backend/dertevideos/BUILD_SHA
+  git reset -q --hard "$OLD"; echo "$OLD" > backend/dertevideos/BUILD_SHA; chmod 644 backend/dertevideos/BUILD_SHA
   log "✗ La construcción falló: staging sigue en ${OLD:0:9}"; exit 1
 fi
 "${C[@]}" up -d
@@ -39,7 +39,7 @@ healthy() {
 if ! healthy; then
   "${C[@]}" logs --tail=60 api | sed -E 's/((sk|rk|pk)[-_][A-Za-z0-9]{3})[A-Za-z0-9_-]{12,}/\1…/g' || true
   log "✗ Staging no supera la comprobación de salud: rollback a ${OLD:0:9}"
-  git reset -q --hard "$OLD"; echo "$OLD" > backend/dertevideos/BUILD_SHA
+  git reset -q --hard "$OLD"; echo "$OLD" > backend/dertevideos/BUILD_SHA; chmod 644 backend/dertevideos/BUILD_SHA
   for s in "${OLDIMG[@]}"; do docker tag "dertevideos-staging-$s:dv-rollback" "dertevideos-staging-$s:latest"; done
   "${C[@]}" up -d --no-build
   exit 1

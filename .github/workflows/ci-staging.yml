@@ -30,7 +30,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -f deploy/Dockerfile -t dertevideos:ci .
+      - name: Build (BUILD_SHA written with a restrictive umask, as on the server)
+        run: (umask 077; echo "$GITHUB_SHA" > backend/dertevideos/BUILD_SHA) && docker build -f deploy/Dockerfile -t dertevideos:ci .
+      - name: The container user can read BUILD_SHA and the code
+        run: |
+          docker run --rm dertevideos:ci sh -euc 'id -un; test -r /app/dertevideos/BUILD_SHA; bad=$(find /app/dertevideos ! -perm -o+r | head -5); [ -z "$bad" ] || { echo "ilegible: $bad"; exit 1; }; [ ! -w /app/dertevideos/BUILD_SHA ]'
+          docker run --rm dertevideos:ci python -c "from dertevideos import version; v = version.sha(); print(v); assert v == '${GITHUB_SHA}', v"
       - name: Blender self-test inside the production image
         run: docker run --rm dertevideos:ci python -c "import json; from dertevideos.media.blender import engine; r = engine.selftest(); print(json.dumps(r)); assert r['ok'], r"
       - name: Blender render test inside the production image
